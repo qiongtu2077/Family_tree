@@ -263,6 +263,8 @@ def test_legacy_password_upgrades_only_after_success(session_api):
 @pytest.mark.parametrize("method,path", [
     ("get", "/api/persons"), ("get", "/api/genealogy/persons"), ("get", "/api/graph/overview"),
     ("get", "/api/auth/pending-requests"), ("get", "/api/admin/graph-issues"),
+    ("get", "/api/admin/archive/export"), ("get", "/api/admin/archive/template"),
+    ("post", "/api/admin/archive/preview"), ("post", "/api/admin/archive/import"),
     ("get", "/api/family-units"), ("get", "/api/relationships"),
     ("post", "/api/persons"), ("post", "/api/genealogy/persons"),
     ("post", "/api/family-units"), ("post", "/api/relationships"),
@@ -303,6 +305,8 @@ def test_regular_user_retains_family_read_access(session_api, path):
     ("delete", "/api/relationships/SPOUSE_OF:p%3Aowner:p%3Aother", None),
     ("post", "/api/admin/init-database", None), ("post", "/api/admin/seed-demo-family", None),
     ("get", "/api/graph/issues", None), ("get", "/api/admin/graph-issues", None),
+    ("get", "/api/admin/archive/export", None), ("get", "/api/admin/archive/people", None),
+    ("post", "/api/admin/archive/preview", None), ("post", "/api/admin/archive/import", None),
     ("get", "/api/auth/pending-requests", None), ("post", "/api/auth/init-demo-users", None),
 ])
 def test_regular_user_cannot_write_structure_or_manage_accounts(session_api, method, path, payload):
@@ -311,6 +315,33 @@ def test_regular_user_cannot_write_structure_or_manage_accounts(session_api, met
     login_as(client)
     kwargs = {"json": payload} if payload is not None else {}
     assert getattr(client, method)(path, **kwargs).status_code == 403
+
+
+def test_archive_preview_confirmation_and_stale_files(session_api):
+    """通过真实管理员会话下载模板、预览、校验版本、确认写入，并拒绝重复提交。"""
+    client, *_ = session_api
+    login_as(client, "admin")
+    assert client.get("/api/admin/archive/people").content.decode("utf-8-sig").startswith("人物编号,姓名,性别")
+    assert client.get("/api/admin/archive/template").content.startswith(b"PK")
+    assert client.get("/api/admin/archive/export").headers["cache-control"] == "no-store"
+    content = "人物编号,姓名,性别,父亲编号\nmember-3,谷秋,女,p:owner".encode()
+    files = {"file": ("family.csv", content, "text/csv")}
+    assert client.post("/api/admin/archive/preview", files={"file": ("bad.csv", b"bad", "text/csv")}).status_code == 422
+    preview = client.post("/api/admin/archive/preview", files=files).json()
+    assert preview["error_count"] == 0
+    assert client.get("/api/persons/member-3").status_code == 404
+    confirm = {"revision": preview["revision"]}
+    other = {"file": ("family.csv", content.replace(b"member-3", b"member-4"), "text/csv")}
+    assert client.post("/api/admin/archive/import", files=other, data=confirm).status_code == 409
+    assert client.get("/api/persons/member-4").status_code == 404
+    response = client.post("/api/admin/archive/import", files=files, data=confirm)
+    assert response.status_code == 201
+    assert response.json()["first_person_id"] == "member-3"
+    assert client.post("/api/admin/archive/import", files=files, data=confirm).status_code == 409
+    assert client.get("/api/persons/search?name=gq").json()[0]["name"] == "谷秋"
+    detail = client.get("/api/genealogy/persons/member-3/detail").json()
+    assert {item["id"] for item in detail["relatives"]} == {"p:owner", "p:child"}
+    assert client.get("/api/graph/relation-path?from=member-3&to=p:owner").status_code == 200
 
 
 def test_admin_retains_person_crud_and_diagnostics(session_api):

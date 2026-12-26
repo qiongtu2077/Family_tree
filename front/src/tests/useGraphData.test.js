@@ -131,7 +131,7 @@ describe('useGraphData', () => {
     await data.loadOverviewGraph('all', 300)
 
     expect(getMainlineGraph).toHaveBeenCalledWith('p1', 2, 4)
-    expect(getInlawGraph).toHaveBeenCalledWith('p1', 'p2', 3)
+    expect(getInlawGraph).toHaveBeenCalledWith('p1', 'p2', 3, null)
     expect(getBridgeGraph).toHaveBeenCalledWith('p1', 'p2', 2, 'f1')
     expect(getBranchGraphByRoot).toHaveBeenCalledWith('person', 'p1', 5)
     expect(getBranchGraph).toHaveBeenCalledWith('f1', 5)

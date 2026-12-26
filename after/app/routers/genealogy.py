@@ -17,6 +17,7 @@ from ..repositories.person_repository import PersonRepository
 from ..schemas import FamilyTreeResponse, PersonCreate, PersonProfileUpdate, PersonResponse, PersonUpdate
 from ..services.family_tree import (
     PERSON_FIELD_NAMES,
+    get_close_relatives,
     get_family_tree_data,
     get_parent_links,
     serialize_person,
@@ -71,6 +72,7 @@ def get_person_detail(
     return {
         **person,
         "age": age,
+        "relatives": get_close_relatives(db, person_id, person["parent_relations"]),
         "can_edit": bool(user and user.is_active and (user.is_admin or user.person_id == person_id)),
     }
 

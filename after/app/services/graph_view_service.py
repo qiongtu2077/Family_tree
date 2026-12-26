@@ -59,9 +59,10 @@ class GraphViewService:
         person_id: str,
         spouse_id: str,
         depth: int,
+        family_unit_id: str | None = None,
     ) -> GraphViewResponse | None:
         """生成配偶原生家族的姻亲谱系图。"""
-        raw_graph = self.repository.get_inlaw_graph(person_id, spouse_id, depth)
+        raw_graph = self.repository.get_inlaw_graph(person_id, spouse_id, depth, family_unit_id)
         if not raw_graph:
             return None
         return self._build_graph_response(raw_graph, "inlaw", center_person_id=str(person_id))

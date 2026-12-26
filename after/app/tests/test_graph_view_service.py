@@ -47,14 +47,14 @@ class FakeRepository:
             "spouse_edges": [],
         }
 
-    def get_inlaw_graph(self, person_id, spouse_id, depth):
+    def get_inlaw_graph(self, person_id, spouse_id, depth, family_unit_id=None):
         """返回姻亲谱系测试图。"""
         raw = self.get_focus_graph(spouse_id, depth)
         raw["persons"].append(FakeNode(["Person"], {"personId": spouse_id, "name": "配偶"}))
         raw["view_context"] = {
             "center_person_id": person_id,
             "spouse_id": spouse_id,
-            "family_unit_id": "f2",
+            "family_unit_id": family_unit_id or "f2",
             "projection_reason": "inlaw_origin_projection",
         }
         return raw

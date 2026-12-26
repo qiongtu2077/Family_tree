@@ -13,3 +13,24 @@ export function matchesPersonSearch(person, keyword) {
   return [person.name, person.name_pinyin, person.name_initials]
     .some(value => normalizePersonSearch(value).includes(query))
 }
+
+/** 名册支持组合检索。多个关键词可分别落在姓名、年份、地点或资料中的任一字段。 */
+export function filterDirectory(people, { keyword, gender, life, ids, sort }) {
+  const terms = keyword.trim().split(/\s+/u).filter(Boolean)
+  const matches = people.filter(person => {
+    if (ids && !ids.has(person.id)) return false
+    if (gender && person.gender !== gender) return false
+    if (life && (life === 'alive') !== person.is_alive) return false
+    if (matchesPersonSearch(person, keyword)) return true
+    const fields = [person.id, person.birth_date, person.death_date, person.occupation, person.address, person.biography, person.motto, person.achievements]
+      .filter(Boolean).map(normalizePersonSearch)
+    return terms.every(term => matchesPersonSearch(person, term) || fields.some(value => value.includes(normalizePersonSearch(term))))
+  })
+  return matches.sort((a, b) => {
+    if (sort === 'birth' && a.birth_date !== b.birth_date) {
+      if (!a.birth_date || !b.birth_date) return a.birth_date ? -1 : 1
+      return a.birth_date.localeCompare(b.birth_date)
+    }
+    return a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id)
+  })
+}

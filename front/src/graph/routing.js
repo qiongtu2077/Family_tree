@@ -29,41 +29,82 @@ function overlaps(minA, maxA, minB, maxB) {
   return Math.min(maxA, maxB) - Math.max(minA, minB) > EPSILON
 }
 
+/** 在相邻障碍的边界寻找可用位置，按坐标扫描而不是对每个候选重复检查全部障碍。 */
+function nearestTrack(desired, barriers, candidates, lower, upper) {
+  barriers.sort((a, b) => a.left - b.left)
+  candidates.sort((a, b) => a - b)
+  let index = 0
+  let occupiedUntil = -Infinity
+  let best
+  for (const value of candidates) {
+    if (value < lower || value > upper) continue
+    // 边界相接可用，只有真正进入开区间的坐标才算被占用。
+    while (index < barriers.length && barriers[index].left < value - EPSILON) {
+      occupiedUntil = Math.max(occupiedUntil, barriers[index].right)
+      index += 1
+    }
+    if (value < occupiedUntil - EPSILON) continue
+    if (best === undefined || Math.abs(value - desired) < Math.abs(best - desired)) best = value
+    if (value >= desired) break
+  }
+  return best
+}
+
 /** 在人物和其他家庭的垂直通道之间选择最近空白列。 */
 export function findFreeColumn(channels, familyId, desired, fromY, toY) {
   const min = Math.min(fromY, toY)
   const max = Math.max(fromY, toY)
-  const people = channels.people.filter(person => overlaps(min, max, person.y - person.height / 2, person.y + person.height / 2))
-  const occupied = channels.vertical.filter(segment => segment.familyId !== familyId && overlaps(min, max, segment.min, segment.max))
-  const candidates = [desired]
-  for (const person of people) candidates.push(person.x - person.width / 2 - CARD_GAP, person.x + person.width / 2 + CARD_GAP)
-  for (const segment of occupied) candidates.push(segment.coordinate - CHANNEL_GAP, segment.coordinate + CHANNEL_GAP)
-  // 最外侧候选越过全部障碍和已占通道，保证有限的输入总能找到有限的轨道。
-  candidates.push(Math.min(...candidates) - CARD_GAP - CHANNEL_GAP, Math.max(...candidates) + CARD_GAP + CHANNEL_GAP)
-  candidates.sort((a, b) => Math.abs(a - desired) - Math.abs(b - desired) || a - b)
-  const column = candidates.find(x => people.every(person => Math.abs(x - person.x) >= person.width / 2 + CARD_GAP - EPSILON) &&
-    occupied.every(segment => Math.abs(x - segment.coordinate) >= CHANNEL_GAP - EPSILON))
-  if (column === undefined) throw new Error('无法为家庭关系分配垂直通道')
-  return column
+  // 常见情况是直达。先检查期望列本身，避免为无冲突的引线建立和排序候选集。
+  if (!channels.people.some(p => Math.abs(desired - p.x) < p.width / 2 + CARD_GAP - EPSILON &&
+      overlaps(min, max, p.y - p.height / 2, p.y + p.height / 2)) &&
+      !channels.vertical.some(s => Math.abs(desired - s.coordinate) < CHANNEL_GAP - EPSILON &&
+      s.familyId !== familyId && overlaps(min, max, s.min, s.max))) return desired
+
+  const barriers = []
+  for (const person of channels.people) {
+    if (!overlaps(min, max, person.y - person.height / 2, person.y + person.height / 2)) continue
+    const clearance = person.width / 2 + CARD_GAP
+    barriers.push({ left: person.x - clearance, right: person.x + clearance })
+  }
+  for (const segment of channels.vertical) {
+    if (segment.familyId === familyId || !overlaps(min, max, segment.min, segment.max)) continue
+    barriers.push({ left: segment.coordinate - CHANNEL_GAP, right: segment.coordinate + CHANNEL_GAP })
+  }
+  // 垂直通道没有左右边界，最外一对端点一定可达。
+  const candidates = []
+  for (const barrier of barriers) candidates.push(barrier.left, barrier.right)
+  return nearestTrack(desired, barriers, candidates, -Infinity, Infinity)
 }
 
 /** 在代际空白带内选择横向轨道，避开已被其他家庭占用的重叠区间。 */
 export function findFreeRow(channels, familyId, desired, fromX, toX, { minY = -Infinity, maxY = Infinity } = {}) {
   const min = Math.min(fromX, toX)
   const max = Math.max(fromX, toX)
-  const people = channels.people.filter(person => overlaps(min, max, person.x - person.width / 2, person.x + person.width / 2))
-  const occupied = channels.horizontal.filter(segment => segment.familyId !== familyId && overlaps(min, max, segment.min, segment.max))
-  const candidates = [desired]
-  for (const person of people) candidates.push(person.y - person.height / 2 - CARD_GAP, person.y + person.height / 2 + CARD_GAP)
-  for (const segment of occupied) candidates.push(segment.coordinate - CHANNEL_GAP, segment.coordinate + CHANNEL_GAP)
-  candidates.push(Math.min(Number.isFinite(maxY) ? maxY : desired, ...candidates) - CARD_GAP - CHANNEL_GAP,
-    Math.max(Number.isFinite(minY) ? minY : desired, ...candidates) + CARD_GAP + CHANNEL_GAP)
+  if (desired >= minY && desired <= maxY &&
+      !channels.people.some(p => Math.abs(desired - p.y) < p.height / 2 - EPSILON &&
+      overlaps(min, max, p.x - p.width / 2, p.x + p.width / 2)) &&
+      !channels.horizontal.some(s => Math.abs(desired - s.coordinate) < CHANNEL_GAP - EPSILON &&
+      s.familyId !== familyId && overlaps(min, max, s.min, s.max))) return desired
+
+  const barriers = []
+  const candidates = []
+  for (const person of channels.people) {
+    if (!overlaps(min, max, person.x - person.width / 2, person.x + person.width / 2)) continue
+    const top = person.y - person.height / 2
+    const bottom = person.y + person.height / 2
+    barriers.push({ left: top, right: bottom })
+    candidates.push(top - CARD_GAP, bottom + CARD_GAP)
+  }
+  for (const segment of channels.horizontal) {
+    if (segment.familyId === familyId || !overlaps(min, max, segment.min, segment.max)) continue
+    const top = segment.coordinate - CHANNEL_GAP
+    const bottom = segment.coordinate + CHANNEL_GAP
+    barriers.push({ left: top, right: bottom })
+    candidates.push(top, bottom)
+  }
   if (Number.isFinite(minY)) candidates.push(minY)
   if (Number.isFinite(maxY)) candidates.push(maxY)
-  candidates.sort((a, b) => Math.abs(a - desired) - Math.abs(b - desired) || a - b)
-  const row = candidates.find(y => Number.isFinite(y) && y >= minY && y <= maxY &&
-    people.every(person => y <= person.y - person.height / 2 + EPSILON || y >= person.y + person.height / 2 - EPSILON) &&
-    occupied.every(segment => Math.abs(y - segment.coordinate) >= CHANNEL_GAP - EPSILON))
+  const row = nearestTrack(desired, barriers, candidates, minY, maxY)
   if (row === undefined) throw new Error('无法在指定人物边界外分配水平通道')
   return row
 }

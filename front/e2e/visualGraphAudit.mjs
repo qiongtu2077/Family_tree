@@ -69,6 +69,7 @@ async function main() {
     await page.getByRole('heading', { name: '家族谱系', exact: true }).waitFor()
     await waitForGraphSettled(page, 'mainline')
     auditCases.push({ id: authEnabled ? 'cookie-session-restore' : 'local-test-entry-restore', status: 'passed' })
+    await auditReadingTools(page)
     await auditMainline(page)
     await auditSpouseViews(page)
     await auditForeignOwnerCapsule(page)
@@ -77,8 +78,10 @@ async function main() {
     await auditRelationPath(page)
     await resetCenterToMainline(page)
     await auditDirectionAndPaternalReading(page)
+    await auditCrossingFixture(page)
     await auditDenseFitFixture(page)
     await auditZoomAndResponsiveViews(page)
+    await auditTouchReading(browser, page)
   } catch (error) {
     findings.push({ severity: 'error', view: 'audit-runtime', message: error.message })
     if (page && !page.isClosed()) {
@@ -216,7 +219,7 @@ async function auditNameSearch(page) {
 /** 选择 API 已确认的中心人物，使用稳定 ID 避免同名人物误选。 */
 async function selectCenterPerson(page) {
   // 首次登录须等自动中心选择或初始画布出现，避免点到异步弹出的遮罩后方。
-  await page.waitForFunction(() => document.querySelector('[role="dialog"][aria-label="选择中心人物"]') || document.querySelector('.graph-canvas canvas'))
+  await page.waitForFunction(() => document.querySelector('dialog[open][aria-label="选择中心人物"]') || document.querySelector('.graph-canvas canvas'))
   const modal = page.getByRole('dialog', { name: '选择中心人物', exact: true })
   if (!(await modal.isVisible())) await page.locator('.center-btn').click()
   await modal.getByPlaceholder('输入姓名搜索中心人物').fill(centerPerson.name)
@@ -549,7 +552,8 @@ async function collectGraphMetrics(page) {
       if (lines.length !== 2) return true
       const [gap, over] = lines
       const values = lines.flatMap(line => ['x1', 'x2', 'y1', 'y2'].map(name => Number(line.getAttribute(name))))
-      return values.some(value => !Number.isFinite(value)) || gap.getAttribute('stroke') !== '#fbfcf9' || Number(gap.getAttribute('stroke-width')) <= Number(over.getAttribute('stroke-width'))
+      const paper = getComputedStyle(shell).backgroundColor
+      return values.some(value => !Number.isFinite(value)) || getComputedStyle(gap).stroke !== paper || Number(gap.getAttribute('stroke-width')) <= Number(over.getAttribute('stroke-width'))
     }).length
     return {
       ...state, canvasCount: document.querySelectorAll('.graph-canvas canvas').length,
@@ -615,20 +619,37 @@ async function viewportSnapshot(page) {
 
 /** 操作独立的方向开关，并核对画布方向及持久化设置。 */
 async function changeDirection(page, direction) {
-  const previous = await page.evaluate(() => ({ direction: window.__familyTreeGraphDebug.getState().direction, cards: window.__familyTreeGraphDebug.getLayout().nodes.filter(node => ['person', 'branchSummary'].includes(node.nodeType)).map(node => ({ id: node.id, x: node.x, y: node.y })) }))
+  /** 方向切换独立调整间距，用真实卡片而非控件状态验证代际方向。 */
+  const readCards = () => page.evaluate(() => {
+    const debug = window.__familyTreeGraphDebug
+    const direction = debug.getState().direction
+    const cards = debug.getLayout().nodes.filter(node => ['person', 'branchSummary'].includes(node.nodeType)).map(node => ({
+      id: node.id, axis: direction === 'horizontal' ? node.x : node.y,
+      cross: direction === 'horizontal' ? node.y : node.x,
+      generation: node.generation, component: node.componentId, size: node.size
+    }))
+    return { direction, cards }
+  })
+  const previous = await readCards()
   await page.getByRole('group', { name: '世代阅读方向', exact: true }).getByRole('button', { name: direction === 'horizontal' ? '横向 · 向右' : '纵向 · 向下', exact: true }).click()
   await page.waitForFunction(expected => window.__familyTreeGraphDebug?.getState().direction === expected && !window.__familyTreeGraphDebug.getState().isAnimating && !document.querySelector('.canvas-state'), direction)
   await waitForGraphSettled(page)
   assert.equal(await page.evaluate(() => localStorage.getItem('familytree:layoutDirection')), direction, '方向未写入localStorage')
   if (previous.direction !== direction) {
-    const current = await page.evaluate(() => window.__familyTreeGraphDebug.getLayout().nodes.filter(node => ['person', 'branchSummary'].includes(node.nodeType)).map(node => ({ id: node.id, x: node.x, y: node.y })))
-    const byId = new Map(current.map(node => [node.id, node]))
+    const current = await readCards()
+    const byId = new Map(current.cards.map(node => [node.id, node]))
+    assert.equal(current.cards.length, previous.cards.length)
     for (const before of previous.cards) {
       const after = byId.get(before.id)
-      // 交换并按卡片长宽比缩放的变换自身也是逆变换。
-      const x = before.y * 140 / 52
-      const y = before.x * 52 / 140
-      assert(after && Math.abs(after.x - x) < .01 && Math.abs(after.y - y) < .01, '方向开关未对实际卡片几何交换世代轴：' + before.id)
+      assert(after && after.generation === before.generation && after.component === before.component, '切换方向改变了人物代际或支系：' + before.id)
+      if (after.size[0] === 140) assert(Math.abs(after.size[1] - 52) < .01, '常规姓名牌发生拉伸')
+      for (const peer of current.cards.filter(card => card.component === after.component && card.id !== after.id)) {
+        if (peer.generation === after.generation) {
+          assert(Math.abs(after.axis - peer.axis) < .01 && Math.abs(after.cross - peer.cross) > .01, '同代人物未在同一层对齐')
+        } else {
+          assert((after.generation - peer.generation) * (after.axis - peer.axis) > 0, '转换后世代轴与实际代际顺序不符')
+        }
+      }
     }
   }
 }
@@ -852,6 +873,36 @@ async function auditStaleReadingMode(page) {
   assert.equal(await page.evaluate(() => window.__familyTreeGraphDebug.getState().direction), direction, '恢复父系阅读改变了既有方向')
 }
 
+/** 即使示例五图无交叉，也必须实际检查独立亲子事实交叉处的断口。 */
+async function auditCrossingFixture(page) {
+  const parents = [centerPerson.id, 'reader-test-parent']
+  const children = ['reader-test-first', 'reader-test-second']
+  const nodes = [...parents, ...children].map((id, index) => ({ id, name: '家人' + (index + 1), type: 'person', gender: 'U' }))
+  const edges = parents.flatMap(source => children.map(target => ({
+    id: source + '>' + target, source, target, relation: 'parent', style: 'solid', metadata: { relationKind: 'biological' }
+  })))
+  const graph = { view_mode: 'mainline', center_person_id: centerPerson.id, view_context: {}, nodes, edges, warnings: [], hidden_relation_count: 0 }
+  const pattern = '**/api/graph/mainline/**'
+  /** 只在本页替换一次图谱读取，不接触数据库。 */
+  const handler = route => route.fulfill({ json: graph })
+  await page.route(pattern, handler)
+  try {
+    await openView(page, VIEWS.mainline)
+    await page.getByRole('button', { name: '适应视图', exact: true }).click()
+    const initial = await auditCurrentView(page, 'crossing-fixture', 'mainline')
+    assert.equal(initial.crossingCount, 1, '两条相交亲子线应只有一个交叉，不能出现折返线或重复断口')
+    assert.equal(initial.crossingMarkerCount, 1, '交叉样本应在实际相交处显示一个断口')
+    await page.locator('.graph-canvas-shell').focus()
+    await page.keyboard.press('ArrowLeft')
+    await page.keyboard.press('+')
+    const moved = await auditCurrentView(page, 'crossing-fixture-panned', 'mainline')
+    assert(moved.zoom > initial.zoom && moved.crossingMarkerCount > 0, '缩放时断口丢失')
+  } finally {
+    await page.unroute(pattern, handler)
+    await resetCenterToMainline(page)
+  }
+}
+
 /** 仅在浏览器内构造300人宽大家庭，验收Worker与低于8%的动态适应倍率。 */
 async function auditDenseFitFixture(page) {
   const familyId = 'family:e2e-dense-fixture'
@@ -914,10 +965,13 @@ async function auditDenseFitFixture(page) {
 /** 操作真实缩放按钮和四种视口，检验视野保留、响应式体积及业务面板。 */
 async function auditZoomAndResponsiveViews(page) {
   await page.getByRole('button', { name: '回到中心', exact: true }).click()
+  await waitForGraphSettled(page, 'mainline')
   const before = await viewportSnapshot(page)
   await page.getByRole('button', { name: '放大图谱', exact: true }).click()
+  await waitForGraphSettled(page, 'mainline')
   const enlarged = await viewportSnapshot(page)
   await page.getByRole('button', { name: '缩小图谱', exact: true }).click()
+  await waitForGraphSettled(page, 'mainline')
   const restored = await viewportSnapshot(page)
   if (enlarged.zoom <= before.zoom || Math.abs(restored.zoom - before.zoom) > 1) findings.push({ severity: 'error', view: 'zoom-controls', message: '放大或缩小按钮未按当前倍率缩放' })
   auditCases.push({ id: 'zoom-controls', before, enlarged, restored })
@@ -935,6 +989,138 @@ async function auditZoomAndResponsiveViews(page) {
     auditCases.push({ id: `resize-preserves-view-${size.width}`, previous, current })
     await auditCurrentView(page, `responsive-${size.width}`, 'mainline')
     await auditReadOnlyPanels(page, size.width)
+  }
+}
+
+// --- 查阅工具与触屏操作 --- //
+
+/** 核对单击不重置视野、近亲跳转、代际名册、搜索定位、短键和减少动态效果。 */
+async function auditReadingTools(page) {
+  const start = await viewportSnapshot(page)
+  const point = await page.evaluate(id => window.__familyTreeGraphDebug.getViewportPoint(id), centerPerson.id)
+  await page.mouse.click(point.x, point.y)
+  const drawer = page.getByRole('complementary', { name: '人物详情', exact: true })
+  await drawer.getByRole('heading', { name: centerPerson.name, exact: true }).waitFor()
+  await drawer.locator('.relatives').waitFor()
+  assert.deepEqual(await viewportSnapshot(page), start, '点击姓名牌改变了原来的视野')
+  await takeScreenshot(page, 'detail-relatives')
+  const relative = drawer.locator('.relative').first()
+  const nextName = await relative.locator('strong').innerText()
+  await relative.click()
+  await drawer.getByRole('heading', { name: nextName, exact: true }).waitFor()
+  await waitForGraphSettled(page, 'mainline')
+  assert.equal(await page.evaluate(() => localStorage.getItem('familytree:centerPersonId')), centerPerson.id)
+  await closePersonDrawer(page)
+  await page.getByRole('button', { name: '适应视图', exact: true }).click()
+  await waitForGraphSettled(page)
+  auditCases.push({ id: 'detail-preserves-view-and-relative-navigation' })
+
+  const ruler = page.locator('.generation-axis button').first()
+  if (await ruler.isVisible()) {
+    const count = Number((await ruler.getAttribute('aria-label')).match(/的 (\d+) 位/)[1])
+    await ruler.click()
+    const group = page.getByRole('dialog', { name: '人物名册' })
+    await group.waitFor()
+    assert.equal(await group.locator('li').count(), Math.min(count, 30))
+    await group.getByRole('button', { name: '关闭人物名册' }).click()
+    auditCases.push({ id: 'generation-directory', count })
+  }
+  await page.getByRole('button', { name: '人物名册', exact: true }).click()
+  const directory = page.getByRole('dialog', { name: '人物名册' })
+  const input = directory.getByRole('searchbox', { name: '检索家族档案' })
+  await input.fill([centerPerson.name_initials, centerPerson.birth_date?.slice(0, 4), centerPerson.occupation].filter(Boolean).join(' '))
+  await directory.getByLabel('查阅范围').selectOption('graph')
+  const row = directory.locator('li').filter({ hasText: centerPerson.name }).first()
+  await row.waitFor()
+  await takeScreenshot(page, 'directory-filtered')
+  await row.getByRole('button', { name: '图中定位' }).click()
+  await drawer.getByRole('heading', { name: centerPerson.name, exact: true }).waitFor()
+  await waitForGraphSettled(page)
+  await closePersonDrawer(page)
+  auditCases.push({ id: 'directory-multifield-locate' })
+
+  await page.locator('.graph-canvas-shell').focus()
+  await page.keyboard.press('/')
+  assert(await page.getByRole('searchbox', { name: '搜索人物姓名' }).evaluate(element => document.activeElement === element))
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '专注阅读', exact: true }).click()
+  await page.locator('.graph-toolbar').waitFor({ state: 'hidden' })
+  await page.keyboard.press('Escape')
+  await page.locator('.graph-toolbar').waitFor()
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  try {
+    await page.locator('.graph-canvas-shell').focus()
+    await page.keyboard.press('Home')
+    const centered = await viewportSnapshot(page)
+    await page.keyboard.press('+')
+    const enlarged = await viewportSnapshot(page)
+    assert(enlarged.zoom > centered.zoom && !(await page.evaluate(() => window.__familyTreeGraphDebug.getState().isAnimating)))
+    await page.keyboard.press('ArrowLeft')
+    assert((await viewportSnapshot(page)).offsetX > enlarged.offsetX)
+    await page.keyboard.press('0')
+    await waitForGraphSettled(page)
+    auditCases.push({ id: 'shortcuts-and-reduced-motion' })
+  } finally {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+  }
+}
+
+/** 在真实触摸上下文发送轻触、单指拖动和双指缩放，避免只改变桌面页面宽度。 */
+async function auditTouchReading(browser, original) {
+  const storageState = await original.context().storageState()
+  for (const width of [320, 390, 768]) {
+    const page = await browser.newPage({
+      viewport: { width, height: width === 320 ? 650 : width === 390 ? 844 : 1024 },
+      hasTouch: true, isMobile: true, deviceScaleFactor: 1, storageState
+    })
+    try {
+      await protectReadOnlyBrowser(page)
+      await page.goto(FRONTEND_URL, { waitUntil: 'domcontentloaded' })
+      await waitForGraphSettled(page, 'mainline')
+      await auditCurrentView(page, 'touch-mainline-' + width, 'mainline')
+      const point = await page.evaluate(id => window.__familyTreeGraphDebug.getViewportPoint(id), centerPerson.id)
+      await page.touchscreen.tap(point.x, point.y)
+      const drawer = page.getByRole('complementary', { name: '人物详情', exact: true })
+      await drawer.getByRole('heading', { name: centerPerson.name, exact: true }).waitFor()
+      await drawer.locator('.relatives').waitFor()
+      await page.getByRole('button', { name: '关闭人物详情', exact: true }).tap()
+      await drawer.waitFor({ state: 'hidden' })
+
+      const before = await viewportSnapshot(page)
+      const session = await page.context().newCDPSession(page)
+      /** 使用 Chromium 触点序列在用户所见的画布坐标操作。 */
+      async function gesture(type, points) {
+        await session.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) })
+      }
+      await gesture('touchStart', [[point.x, point.y]])
+      await gesture('touchMove', [[point.x + 40, point.y - 28]])
+      await gesture('touchEnd', [])
+      const moved = await viewportSnapshot(page)
+      assert(moved.offsetX - before.offsetX > 30 && before.offsetY - moved.offsetY > 20, '单指拖动没有平移')
+      await gesture('touchStart', [[point.x - 25, point.y], [point.x + 25, point.y]])
+      await gesture('touchMove', [[point.x - 45, point.y], [point.x + 45, point.y]])
+      await gesture('touchEnd', [])
+      const pinched = await viewportSnapshot(page)
+      assert(pinched.zoom > moved.zoom && !(await drawer.isVisible()), '双指缩放无效或拖动误开档案')
+      await session.detach()
+      await page.getByRole('button', { name: '家族全景', exact: true }).tap()
+      await waitForGraphSettled(page, 'overview')
+      await page.getByRole('button', { name: '查找支系', exact: true }).tap()
+      await page.getByLabel('查找支系成员').fill(centerPerson.name_initials)
+      await page.locator('.branch-options button').first().tap()
+      await page.getByRole('button', { name: '收起阅读设置' }).tap()
+      await waitForGraphSettled(page, 'overview')
+      assert(await page.evaluate(() => window.__familyTreeGraphDebug.getLayout().nodes.some(node => node.nodeType === 'person')))
+      await page.getByRole('button', { name: '专注阅读', exact: true }).tap()
+      await page.getByRole('button', { name: '退出专注阅读', exact: true }).tap()
+      await takeScreenshot(page, 'touch-expanded-' + width)
+      auditCases.push({ id: 'touch-gestures-and-navigation-' + width, before, moved, pinched })
+    } catch (error) {
+      await takeScreenshot(page, 'touch-failure-' + width)
+      throw error
+    } finally {
+      await page.close()
+    }
   }
 }
 
@@ -971,7 +1157,9 @@ async function auditReadOnlyPanels(page, width) {
     { entry: '账号审批', dialog: '账号审批', close: '关闭 ×' }
   ]
   for (const item of panels) {
-    await page.locator('.toolbar-actions').getByRole('button', { name: item.entry, exact: true }).click()
+    const entry = page.locator('.toolbar-actions').getByRole('button', { name: item.entry, exact: true })
+    if (!(await entry.isVisible())) await page.getByRole('button', { name: '更多操作', exact: true }).click()
+    await entry.click()
     const panel = page.getByRole('dialog', { name: item.dialog, exact: true })
     await panel.waitFor()
     if (item.entry === '资料管理') {

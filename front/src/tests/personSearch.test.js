@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { matchesPersonSearch, normalizePersonSearch } from '../utils/personSearch'
+import { filterDirectory, matchesPersonSearch, normalizePersonSearch } from '../utils/personSearch'
 
 const person = {
   id: 'p:zhang-mingyuan',
@@ -46,5 +46,24 @@ describe('人物姓名、全拼与首拼检索', () => {
     expect(matchesPersonSearch(record, '李')).toBe(false)
     expect(matchesPersonSearch(record, '医生')).toBe(false)
     expect(matchesPersonSearch(record, 'p:zhang-mingyuan')).toBe(false)
+  })
+})
+
+describe('人物名册组合筛选', () => {
+  const records = [
+    { ...person, id: 'a', gender: 'M', is_alive: true, occupation: '教师', address: '南京', birth_date: '1990-10-09' },
+    { ...person, id: 'b', gender: 'M', is_alive: false, occupation: '木工', address: '苏州', birth_date: '1950-01-01' },
+    { id: 'c', name: '张霞', gender: 'F', is_alive: true, biography: '少时曾在南京读书' }
+  ]
+  it('同名者可用首拼、职业和地点组合区分', () => {
+    expect(filterDirectory(records, { keyword: 'ZMY 教师 南京' }).map(item => item.id)).toEqual(['a'])
+    expect(filterDirectory(records, { keyword: '南京', gender: 'F' }).map(item => item.id)).toEqual(['c'])
+    expect(filterDirectory(records, { keyword: '1950', life: 'deceased' }).map(item => item.id)).toEqual(['b'])
+  })
+  it('先限制可见范围再排序，不变更原始名册', () => {
+    expect(filterDirectory(records, { keyword: '', sort: 'birth', ids: new Set(['a', 'b']) }).map(item => item.id)).toEqual(['b', 'a'])
+    expect(filterDirectory(records, { keyword: '', sort: 'birth' }).at(-1).id).toBe('c')
+    expect(filterDirectory(records, { keyword: '', life: 'alive', ids: new Set() })).toEqual([])
+    expect(records.map(item => item.id)).toEqual(['a', 'b', 'c'])
   })
 })

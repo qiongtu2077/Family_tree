@@ -103,7 +103,7 @@ describe('graph presentation direction', () => {
     for (const node of people.values()) {
       expect(node.size[0]).toBeCloseTo(140, 8)
       expect(node.size[1]).toBeCloseTo(52, 8)
-      expect(node.labelCfg.style.fontSize).toBe(15)
+      expect(node.labelCfg.style.fontSize).toBe(18)
     }
     for (const family of families) {
       for (const parent of family.parents) {
@@ -115,7 +115,7 @@ describe('graph presentation direction', () => {
 
   it('transforms every hidden endpoint with the same affine mapping and meets the child card left boundary', () => {
     const graph = graphOf([unit('core', ['father', 'mother'], ['child'])])
-    const vertical = createGraphPresentation(graph, { direction: 'vertical' })
+    const vertical = createFamilyLayout(graph, { direction: 'horizontal' })
     const horizontal = createGraphPresentation(graph, { direction: 'horizontal' })
     const nodes = new Map(horizontal.nodes.map(node => [node.id, node]))
     for (const original of vertical.nodes) {
@@ -124,6 +124,8 @@ describe('graph presentation direction', () => {
       expect(transformed.y).toBeCloseTo(original.x * 52 / 140, 8)
     }
     const child = nodes.get('child')
+    expect(child.x - nodes.get('father').x).toBeLessThan(320)
+    expect(Math.abs(nodes.get('father').y - nodes.get('mother').y)).toBeGreaterThan(72)
     const endpoints = horizontal.nodes.filter(node => node.nodeType === 'anchor')
     expect(endpoints.some(node => Math.abs(node.x - (child.x - child.size[0] / 2)) < 0.01 && Math.abs(node.y - child.y) < 0.01)).toBe(true)
     expectClearGeometry(horizontal)
@@ -179,11 +181,11 @@ describe('graph presentation direction', () => {
     }
   })
 
-  it('changes capsule dimensions consistently while retaining navigation and person count metadata', () => {
+  it('keeps navigation entries upright below horizontal generations with unchanged counts', () => {
     const original = { id: 'capsule:one', x: 30, y: 80, nodeType: 'branchCapsule', label: '这是需要换行的旁支家族资料入口', size: [252, 44], raw: { person_count: 12, root_family_unit_id: 'unit-one', target_view: 'branch' } }
     const transformed = orientLayout({ nodes: [original], edges: [] }, 'horizontal').nodes[0]
-    expect(transformed.size[0]).toBeCloseTo(44 * 140 / 52)
-    expect(transformed.size[1]).toBeCloseTo(252 * 52 / 140)
+    expect(transformed.size).toEqual(original.size)
+    expect(transformed.y - transformed.size[1] / 2).toBeGreaterThan(0)
     expect(transformed.raw).toEqual(original.raw)
     expect(transformed.label.replaceAll('\n', '')).toBe(original.label)
   })

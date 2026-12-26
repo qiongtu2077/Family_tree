@@ -48,11 +48,12 @@ def get_inlaw_graph(
     person_id: str,
     spouse_id: str,
     depth: int = Query(3, ge=1, le=10, description="配偶原生家族追溯深度"),
+    family_unit_id: str | None = Query(None, description="同一伴侣对应的具体家庭"),
     session=Depends(get_db),
 ):
     """获取姻亲谱系图。"""
     service = GraphViewService(GraphRepository(session))
-    graph = service.get_inlaw_graph(person_id, spouse_id, depth)
+    graph = service.get_inlaw_graph(person_id, spouse_id, depth, family_unit_id)
     if not graph:
         raise HTTPException(status_code=404, detail="两人不是配偶关系或姻亲谱系不可展示")
     return graph

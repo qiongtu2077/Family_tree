@@ -100,8 +100,7 @@ function touchesCard(line, node, topOnly = false) {
 }
 
 /** 验证家庭线段连成完整网络，亲子线真正到达每个子女的卡片顶部端口。 */
-function expectConnectedFamily(layout, family) {
-  const lines = segments(layout, 'family:' + family.id)
+function expectConnectedFamily(layout, family, lines = segments(layout, 'family:' + family.id)) {
   expect(lines.length).toBeGreaterThan(0)
   const reached = new Set([0])
   let changed = true
@@ -490,15 +489,25 @@ describe('family layout geometry and relationship regressions', () => {
     expect(new Set(layout.edges.map(edge => edge.familyId))).toEqual(new Set(families.map(family => 'family:' + family.id)))
     expectDistinctCards(layout)
     expectClearOrthogonalLines(layout)
-    for (const family of families) expectConnectedFamily(layout, family)
+    // 密集样本在同一个布局中只做一次端点和家庭索引，所有家庭仍逐一核对连通性。
+    const byFamily = new Map()
+    const lines = new Map()
+    for (const line of segments(layout)) {
+      const { id, familyId } = line.edge
+      lines.set(id, line)
+      if (!byFamily.has(familyId)) byFamily.set(familyId, [])
+      byFamily.get(familyId).push(line)
+    }
+    for (const family of families) expectConnectedFamily(layout, family, byFamily.get('family:' + family.id))
     expect(layout.crossings.length).toBeGreaterThan(0)
-    const lines = new Map(segments(layout).map(line => [line.edge.id, line]))
-    for (const crossing of layout.crossings) {
+    // 批量返回具体错误编号，不为数万个有效交点反复创建断言对象。
+    const invalid = layout.crossings.filter(crossing => {
       const over = lines.get(crossing.overEdgeId)
       const under = lines.get(crossing.underEdgeId)
-      expect(over.edge.familyId).not.toBe(under.edge.familyId)
-      expect(onSegment(crossing, over) && onSegment(crossing, under)).toBe(true)
-    }
+      return !over || !under || over.edge.familyId === under.edge.familyId ||
+        !onSegment(crossing, over) || !onSegment(crossing, under)
+    })
+    expect(invalid.map(crossing => crossing.id)).toEqual([])
   })
 
   it('keeps an isolated selected person visible and supports an empty DTO', async () => {

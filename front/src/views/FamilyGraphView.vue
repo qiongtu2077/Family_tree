@@ -1,83 +1,74 @@
 <template>
-  <div class="family-graph-view">
-    <GraphToolbar :model-value="interactions.selectedView.value" v-model:search-keyword="interactions.searchKeyword.value" :is-admin="isAdmin" :auth-enabled="authEnabled" :center-person-name="centerPersonName"
-      @update:model-value="requestView" @search="handleSearch" @open-center="openCenterModal" @show-center-scope="showCenterScope" @open-relation="openRelationPanel" @open-admin="openAdminPanel" @open-manage="manageOpen = true" @open-requests="requestsOpen = true" @open-profile="openOwnProfile" @logout="$emit('logout')" />
+  <div class="family-graph-view" :class="{ 'focus-reading': focused }">
+    <GraphToolbar v-show="!focused" :search-keyword="interactions.searchKeyword.value"
+      :matches="interactions.searchResults.value" :searched="searchHasRun" :visible-ids="visibleIds"
+      :is-admin="isAdmin" :auth-enabled="authEnabled"
+      @update:search-keyword="changeSearch" @search="handleSearch" @dismiss="dismissSearch"
+      @focus="focusPerson" @inspect="inspectPerson" @open-directory="openDirectory()"
+      @open-relation="openRelationPanel" @open-admin="openAdminPanel" @open-manage="manageOpen = true"
+      @open-requests="requestsOpen = true" @open-profile="openOwnProfile" @logout="$emit('logout')" />
 
-    <main class="workspace" :class="{ 'has-detail': interactions.selectedPerson.value }">
-      <section class="left-rail" aria-label="家谱浏览设置">
-        <div class="status-card">
-          <span class="eyebrow">家族档案 / 当前视图</span>
-          <strong>{{ readingMode === 'paternal' ? '父系阅读图' : currentViewLabel }}</strong>
-          <p>{{ currentViewHint }}</p>
-          <div v-if="centerPersonName" class="observer"><span class="observer-avatar">{{ centerPersonName.slice(0, 1) }}</span><div><small>正在以此人为中心</small><b>{{ centerPersonName }}</b></div><button @click="openCenterModal">更换</button></div>
-          <div class="scope-summary"><span><b>{{ displayedPersonCount }}</b> 位人物</span><span v-if="displayGraph.hidden_relation_count">旁支范围约 {{ displayGraph.hidden_relation_count }} 位</span></div>
-          <small class="context-hint">{{ currentContextHint }}</small>
-        </div>
+    <main class="workspace">
+      <GraphSidebar v-show="!focused || settingsOpen" v-model:expanded="settingsOpen"
+        v-model:ancestor="ancestorDepth" v-model:descendant="descendantDepth" v-model:branch="branchDepth"
+        v-model:paternal-ancestor="paternalAncestorDepth" v-model:paternal-branch="paternalBranchDepth"
+        :model-value="interactions.selectedView.value" :center="data.centerContext.value?.person"
+        :people="data.people.value" :can-back="centerHistory.length > 1" :loading="data.isLoading.value"
+        :has-spouse="Boolean(spouseOptions.length)" :has-family="Boolean(familyOptions.length)"
+        :spouse-name="selectedSpouseOption?.person.name" :paternal="readingMode === 'paternal'"
+        :paternal-info="displayGraph.paternal_context" :overview="overviewInfo" :center-scope="overviewScope !== 'all'"
+        @open-center="openCenterModal()" @select-view="requestView" @change-mode="changeReadingMode"
+        @parameters="chooseParameters" @back="goBackCenter" @refresh="refreshView" @center-scope="showCenterScope"
+        @expand-all="expandAllBranches" @collapse-all="collapseAllBranches" @toggle-branch="toggleOverviewBranch" />
 
-        <div v-if="data.errorMessage.value" class="error-card" role="alert"><span>{{ data.errorMessage.value }}</span><button aria-label="关闭错误提示" @click="data.errorMessage.value = ''">×</button></div>
-
-        <div class="explore-card">
-          <h3>阅读方式</h3>
-          <div class="reading-switch" role="group" aria-label="家谱关系范围">
-            <button type="button" :aria-pressed="readingMode === 'family'" :disabled="data.isLoading.value" @click="changeReadingMode('family')">完整家谱</button>
-            <button type="button" :aria-pressed="readingMode === 'paternal'" :disabled="data.isLoading.value" @click="changeReadingMode('paternal')">父系阅读</button>
+      <FamilyGraphCanvas ref="canvasRef" :graph="displayGraph" :direction="layoutDirection"
+        :title="readingMode === 'paternal' ? '父系阅读图' : currentViewLabel" :context="currentContextHint"
+        :focused="focused" :is-loading="data.isLoading.value" :has-people="Boolean(data.people.value.length)" :can-manage="isAdmin"
+        :center-person-id="data.centerPersonId.value" :selected-person-id="interactions.selectedPersonId.value"
+        @select-person="selectPerson" @select-capsule="handleCapsuleClick" @toggle-branch="toggleOverviewBranch"
+        @direction="changeDirection" @generation="openDirectory" @settings="settingsOpen = true"
+        @toggle-focus="toggleFocus" @rendered="handleRendered" @choose-center="openCenterModal()" @manage="manageOpen = true">
+        <template #notice>
+          <div v-if="data.errorMessage.value || displayGraph.warnings.length" class="graph-notices">
+            <div v-if="data.errorMessage.value" class="error-card" role="alert">
+              <span>{{ data.errorMessage.value }}</span><button aria-label="关闭错误提示" @click="data.errorMessage.value = ''"><X :size="16" /></button>
+            </div>
+            <details v-if="displayGraph.warnings.length" class="warning-card">
+              <summary>视图提示 · {{ displayGraph.warnings.length }}</summary>
+              <p v-for="warning in displayGraph.warnings" :key="warning">{{ warning }}</p>
+            </details>
           </div>
-          <div class="reading-switch direction-switch" role="group" aria-label="世代阅读方向">
-            <button type="button" :aria-pressed="layoutDirection === 'vertical'" @click="changeDirection('vertical')">纵向 · 向下</button>
-            <button type="button" :aria-pressed="layoutDirection === 'horizontal'" @click="changeDirection('horizontal')">横向 · 向右</button>
-          </div>
-          <p v-if="readingMode === 'paternal'" class="reading-note">沿已确认生父关系追溯，保留配偶及全部直接子女。绿色边框为父系主干。</p>
-          <div v-if="readingMode === 'paternal'" class="depth-controls paternal-controls">
-            <label>父系上溯范围<select v-model.number="paternalAncestorDepth" @change="refreshView"><option v-for="depth in [1,2,3,4,5]" :key="depth" :value="depth">{{ depth }} 代</option></select></label>
-            <label>展开父系旁支<select v-model.number="paternalBranchDepth" @change="refreshView"><option v-for="depth in [0,1,2,3]" :key="depth" :value="depth">{{ depth ? depth + ' 层' : '只看近亲' }}</option></select></label>
-          </div>
-          <p v-if="displayGraph.paternal_context" class="reading-note">{{ displayGraph.paternal_context.core_person_ids.length }} 位主干人物 · {{ displayGraph.paternal_context.omitted_person_count }} 位暂收起。范围之外的祖先可增加上溯代数查看。</p>
-          <h3 v-if="readingMode === 'family'">浏览范围</h3>
-          <div v-if="interactions.selectedView.value === 'mainline' && readingMode === 'family'" class="depth-controls">
-            <label>向上追溯<select v-model.number="ancestorDepth" @change="refreshView"><option v-for="depth in [1,2,3,4,5]" :key="depth" :value="depth">{{ depth }} 代祖先</option></select></label>
-            <label>向下展开<select v-model.number="descendantDepth" @change="refreshView"><option v-for="depth in [1,2,3,4,5]" :key="depth" :value="depth">{{ depth }} 代后代</option></select></label>
-          </div>
-          <label v-else-if="interactions.selectedView.value !== 'overview' && readingMode === 'family'" class="single-depth">展示代数<select v-model.number="branchDepth" @change="refreshView"><option v-for="depth in [1,2,3,4,5,6]" :key="depth" :value="depth">{{ depth }} 代</option></select></label>
-          <div v-else-if="interactions.selectedView.value === 'overview'" class="overview-scope"><p>{{ overviewScope === 'all' ? '浏览所有已录入家族及其连接。' : '只展示中心人物的亲缘范围。' }}</p><button v-if="overviewScope !== 'all'" @click="requestView('overview')">查看全部家族</button></div>
-          <button v-if="spouseOptions.length" class="context-button" @click="openParameterModal('spouse', 'inlaw')">{{ selectedSpouseOption ? `配偶：${selectedSpouseOption.person.name}` : '选择配偶 / 伴侣' }}<span>↗</span></button>
-          <button v-if="familyOptions.length" class="context-button" @click="openParameterModal('family', 'branch')">选择家庭分支<span>↗</span></button>
-          <div class="navigation-actions"><button :disabled="centerHistory.length < 2" @click="goBackCenter">← 上一位</button><button :disabled="data.isLoading.value" @click="refreshView">刷新家谱</button></div>
-        </div>
-
-        <div v-if="overviewInfo" class="explore-card branch-browser">
-          <h3>家族支系 · {{ overviewInfo.branches.length }}</h3>
-          <p class="reading-note">按真实生养家庭归组，每位人物只归属一支。跨支关系保留连接，点击摘要可展开。</p>
-          <div class="reading-switch" role="group" aria-label="全景支系展开范围"><button type="button" :aria-pressed="overviewInfo.expandedBranchIds.length === 0" @click="collapseAllBranches">收起全部</button><button type="button" :aria-pressed="overviewInfo.branches.length > 0 && overviewInfo.expandedBranchIds.length === overviewInfo.branches.length" @click="expandAllBranches">展开全部</button></div>
-          <p class="branch-count">已展开 {{ overviewInfo.visiblePersonCount }} 位 · 收起 {{ overviewInfo.collapsedPersonCount }} 位</p>
-          <div class="branch-options" aria-label="家族支系列表"><button v-for="branch in overviewInfo.branches" :key="branch.id" type="button" :data-branch-id="branch.id" :aria-expanded="overviewInfo.expandedBranchIds.includes(branch.id)" @click="toggleOverviewBranch(branch.id)"><strong>{{ branch.title }}</strong><span>{{ branch.personCount }} 位 · {{ overviewInfo.expandedBranchIds.includes(branch.id) ? '收起' : '展开' }}</span></button></div>
-        </div>
-
-        <div v-if="searchHasRun" class="search-results">
-          <div class="section-heading"><h3>搜索结果 <small>{{ interactions.searchResults.value.length }}</small></h3><button aria-label="收起搜索结果" @click="searchHasRun = false">×</button></div>
-          <p v-if="!interactions.searchResults.value.length">没有匹配人物，请尝试其他姓名。</p>
-          <button v-for="person in interactions.searchResults.value" :key="person.id" @click="focusPerson(person.id)"><span>{{ person.name }}</span><small>{{ person.birth_date?.slice(0, 4) || '年份未知' }} →</small></button>
-        </div>
-        <div v-if="displayGraph.warnings.length" class="warning-card"><h3>视图提示</h3><p v-for="warning in displayGraph.warnings" :key="warning">{{ warning }}</p></div>
-        <p class="archive-note">一代一代的名字，<br />连成属于我们的来处。</p>
-      </section>
-
-      <FamilyGraphCanvas ref="canvasRef" class="canvas-area" :graph="displayGraph" :direction="layoutDirection" :is-loading="data.isLoading.value" :center-person-id="data.centerPersonId.value" :selected-person-id="interactions.selectedPersonId.value" @select-person="selectPerson" @select-capsule="handleCapsuleClick" @toggle-branch="toggleOverviewBranch" />
-      <PersonDetailDrawer :person="interactions.selectedPerson.value" @close="interactions.clearSelection" @focus="focusPerson" @open-relation="openRelationPanel" @edit="editPersonProfile" />
+        </template>
+      </FamilyGraphCanvas>
+      <Transition name="sheet">
+        <PersonDetailDrawer v-if="interactions.selectedPerson.value" :person="interactions.selectedPerson.value"
+          :class="{ 'dock-left': drawerLeft }" :loading="loadingPerson" :in-graph="visibleIds.has(interactions.selectedPersonId.value)" @close="interactions.clearSelection"
+          @focus="focusPerson" @inspect="inspectPerson" @open-relation="openRelationPanel" @edit="editPersonProfile" />
+      </Transition>
     </main>
 
-    <RelationPathPanel :open="interactions.isRelationPanelOpen.value" :people="data.people.value" :initial-person="interactions.selectedPerson.value || data.centerContext.value?.person" :query-relation="data.loadRelationPath" @close="interactions.isRelationPanelOpen.value = false" />
+    <PeopleDirectory v-if="directoryOpen" :people="data.people.value" :visible-ids="visibleIds"
+      :initial-keyword="directoryGroup ? '' : interactions.searchKeyword.value" :generation="directoryGroup"
+      @inspect="inspectPerson" @focus="focusPerson" @close="directoryOpen = false" />
+    <RelationPathPanel :open="interactions.isRelationPanelOpen.value" :people="data.people.value" :initial-person="interactions.selectedPerson.value || data.centerContext.value?.person" :query-relation="data.loadRelationPath" @inspect="inspectPerson" @close="interactions.isRelationPanelOpen.value = false" />
     <GraphIssuePanel :open="interactions.isAdminPanelOpen.value" :issues="data.issues.value" @close="interactions.isAdminPanelOpen.value = false" @refresh="loadIssues" />
-    <FamilyDataManager v-if="isAdmin" :open="manageOpen" @close="manageOpen = false" @changed="refreshAfterChanges" />
+    <FamilyDataManager v-if="isAdmin" :open="manageOpen" @close="manageOpen = false" @changed="refreshAfterChanges" @view="focusPerson" />
     <RegistrationRequests v-if="isAdmin" :open="requestsOpen" @close="requestsOpen = false" />
     <ProfileEditor :open="profileOpen" :current-user="currentUser" :person-id="profilePersonId" @close="profileOpen = false" @changed="refreshAfterChanges" />
-    <CenterPersonModal v-model:keyword="centerKeyword" :open="centerModalOpen" mode="center" :options="centerCandidates" :selected-id="selectedCenterCandidate?.id || ''" @search="searchCenterPeople" @select="selectedCenterCandidate = $event" @confirm="confirmCenterPerson" @cancel="centerModalOpen = false" />
+    <CenterPersonModal :keyword="centerKeyword" :open="centerModalOpen" :busy="changingCenter" :error="data.errorMessage.value"
+      mode="center" :options="centerCandidates" :selected-id="selectedCenterCandidate?.id || ''"
+      @update:keyword="filterCenterPeople" @search="searchCenterPeople" @select="selectedCenterCandidate = $event"
+      @confirm="confirmCenterPerson" @cancel="centerModalOpen = false" />
     <CenterPersonModal :open="parameterModalOpen" :mode="parameterMode" :options="parameterOptions" :selected-id="selectedParameterId" @select="selectedParameterOption = $event" @confirm="confirmParameterSelection" @cancel="parameterModalOpen = false" />
   </div>
 </template>
 
 <script setup>
 /** 族谱工作区：组织五图、中心导航、查看范围和资料维护。 */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { X } from '@lucide/vue'
+import GraphSidebar from '../components/graph/GraphSidebar.vue'
+import PeopleDirectory from '../components/graph/PeopleDirectory.vue'
 import GraphIssuePanel from '../components/admin/GraphIssuePanel.vue'
 import FamilyDataManager from '../components/admin/FamilyDataManager.vue'
 import RegistrationRequests from '../components/admin/RegistrationRequests.vue'
@@ -92,12 +83,21 @@ import { useGraphInteractions } from '../composables/useGraphInteractions'
 import { getPersonDetail } from '../api/genealogy'
 import { projectOverviewBranches } from '../graph/overviewBranches'
 import { createPaternalProjection } from '../graph/paternalProjection'
+import { matchesPersonSearch } from '../utils/personSearch'
 
 const props = defineProps({ currentUser: { type: Object, default: null }, isAdmin: { type: Boolean, default: false }, authEnabled: { type: Boolean, default: true } })
 defineEmits(['logout'])
 const data = useGraphData()
 const interactions = useGraphInteractions(data)
 const canvasRef = ref(null)
+const focused = ref(false)
+const settingsOpen = ref(false)
+const drawerLeft = ref(false)
+const loadingPerson = ref(false)
+const directoryOpen = ref(false)
+const directoryGroup = shallowRef(null)
+const visibleIds = shallowRef(new Set())
+let pendingLocation = null
 const ancestorDepth = ref(2)
 const descendantDepth = ref(2)
 const branchDepth = ref(3)
@@ -116,6 +116,8 @@ const profilePersonId = ref(null)
 const searchHasRun = ref(false)
 const centerModalOpen = ref(false)
 const centerKeyword = ref('')
+const changingCenter = ref(false)
+let candidateRequest = 0
 const centerCandidates = ref([])
 const selectedCenterCandidate = ref(null)
 const centerHistory = ref([])
@@ -132,39 +134,47 @@ let personRequest = 0
 let hasOpenedPaternal = false
 
 const labels = { mainline: '本家主线图', inlaw: '姻亲谱系图', bridge: '联姻桥接图', branch: '后代分支图', overview: '家族全景图' }
-const hints = {
-  mainline: '从中心人物出发，向上寻根，向下看见家族的延续。',
-  inlaw: '沿着一段伴侣关系，走进另一边的原生家族。',
-  bridge: '把两边家族放在一起，读懂联姻形成的连接。',
-  branch: '从一位祖先或一个家庭，展开后代的分支。',
-  overview: '在完整家族中寻找支系、人物与彼此的连接。'
-}
 const currentViewLabel = computed(() => labels[interactions.selectedView.value])
-const currentViewHint = computed(() => readingMode.value === 'paternal' ? '沿明确记录的生父关系寻根，同时保留配偶、子女与旁支入口。' : hints[interactions.selectedView.value])
-const centerPersonName = computed(() => data.centerContext.value?.person.name || '')
 const spouseOptions = computed(() => data.centerContext.value?.available_spouses || [])
 const familyOptions = computed(() => data.centerContext.value?.available_family_units || [])
 const parameterOptions = computed(() => parameterMode.value === 'family' ? familyOptions.value : spouseOptions.value)
 const displayGraph = computed(() => {
   const graph = data.graph.value
-  if (data.isLoading.value) return graph
-  if (graph.view_mode === 'overview') return projectOverviewBranches(graph, expandedBranches.value)
+  if (graph.view_mode === 'overview') return projectOverviewBranches({ ...graph, center_person_id: data.centerPersonId.value }, expandedBranches.value)
   if (readingMode.value === 'paternal' && graph.view_mode === 'mainline' && graph.nodes.some(node => node.id === data.centerPersonId.value)) {
     return createPaternalProjection(graph, data.centerPersonId.value, { sideBranchDepth: paternalBranchDepth.value, maxAncestorDepth: paternalAncestorDepth.value })
   }
   return graph
 })
 const overviewInfo = computed(() => displayGraph.value.overview_branches || null)
-// 聚合图报告总人数，父系切片报告当前实际展示的人数。
-const displayedPersonCount = computed(() => overviewInfo.value?.totalPersonCount ?? displayGraph.value.nodes.filter(node => node.type === 'person').length)
-const selectedParameterId = computed(() => parameterMode.value === 'family' ? selectedParameterOption.value?.family_unit_id || '' : selectedParameterOption.value?.person.id || '')
+const selectedParameterId = computed(() => {
+  const option = selectedParameterOption.value
+  if (!option) return ''
+  return parameterMode.value === 'family' ? option.family_unit_id : JSON.stringify([option.person.id, option.family_unit_id])
+})
 const currentContextHint = computed(() => {
   if (interactions.selectedView.value === 'overview') return overviewScope.value === 'all' ? '完整家族关系' : '中心人物亲缘范围'
   if (interactions.selectedView.value === 'inlaw' || interactions.selectedView.value === 'bridge') return selectedSpouseOption.value ? `与 ${selectedSpouseOption.value.person.name} 的家庭连接` : ''
-  return data.graph.value.hidden_relation_count ? '点击图中分支入口，继续探索旁支。' : '点击人物，阅读更多家族记忆。'
+  return displayGraph.value.hidden_relation_count ? '旁支约 ' + displayGraph.value.hidden_relation_count + ' 人' : ''
 })
 
-// --- 搜索与中心人物 --- //
+// --- 视图和支系 --- //
+
+/** 进入专注模式不改变数据范围或当前倍率。 */
+function toggleFocus() {
+  settingsOpen.value = false
+  focused.value = !focused.value
+}
+
+/** 优先关闭正在操作的内层面板，编辑框和独立模态框自行处理键盘。 */
+function handleEscape(event) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || document.querySelector('[aria-modal="true"]')) return
+  if (event.target.closest('input, select, textarea, .graph-toolbar')) return
+  if (settingsOpen.value) settingsOpen.value = false
+  else if (interactions.selectedPerson.value) interactions.clearSelection()
+  else if (focused.value) toggleFocus()
+}
+
 
 /** 将关系范围与世代方向分开；父系首次进入时使用纵向阅读。 */
 async function changeReadingMode(mode) {
@@ -201,6 +211,49 @@ function expandAllBranches() { expandedBranches.value = overviewInfo.value.branc
 /** 回到支系摘要地图，人物和家庭事实仍保存在原始图谱中。 */
 function collapseAllBranches() { expandedBranches.value = []; interactions.clearSelection() }
 
+// --- 查找、定位与中心人物 --- //
+
+/** 编辑查询词时清除上一次搜索的候选。 */
+function changeSearch(value) {
+  interactions.searchKeyword.value = value
+  dismissSearch()
+}
+
+/** 忽略已收起面板对应的后到响应。 */
+function dismissSearch() {
+  searchRequest += 1
+  searchHasRun.value = false
+}
+
+/** 打开全族名册或代际标尺指定的一组真实人物。 */
+function openDirectory(group = null) {
+  directoryGroup.value = group
+  directoryOpen.value = true
+}
+
+/** 画布布局完成后再定位刚展开的人物，避免把支系摘要当作真人。 */
+function handleRendered(ids) {
+  visibleIds.value = new Set(ids)
+  if (pendingLocation && pendingLocation === interactions.selectedPersonId.value) {
+    canvasRef.value.locatePerson(pendingLocation, { withDrawer: true })
+  }
+  pendingLocation = null
+}
+
+/** 名册和近亲跳转不更改浏览中心；全景只展开目标所在的支系。 */
+function inspectPerson(person) {
+  directoryOpen.value = false
+  pendingLocation = null
+  const summary = overviewInfo.value?.personBranchIds[person.id]
+  if (summary && !overviewInfo.value.expandedBranchIds.includes(summary)) {
+    pendingLocation = person.id
+    expandedBranches.value = [...expandedBranches.value, summary]
+  } else if (visibleIds.value.has(person.id)) {
+    canvasRef.value.locatePerson(person.id, { withDrawer: true })
+  }
+  selectPerson(person)
+}
+
 /** 搜索人物并只保留最新关键词的结果。 */
 async function handleSearch() {
   const request = ++searchRequest
@@ -209,31 +262,51 @@ async function handleSearch() {
     if (request !== searchRequest) return
     interactions.searchResults.value = results
     searchHasRun.value = Boolean(interactions.searchKeyword.value.trim())
-  } catch (error) { showError(error) }
+  } catch (error) { if (request === searchRequest) showError(error) }
 }
 
 /** 展示已有名册并预选当前中心人物。 */
 function openCenterModal(view = 'mainline') {
+  data.errorMessage.value = ''
   pendingView.value = view
   selectedCenterCandidate.value = data.centerContext.value?.person || null
-  centerKeyword.value = ''
-  centerCandidates.value = data.people.value.slice(0, 30)
+  filterCenterPeople('')
   centerModalOpen.value = true
 }
 
-/** 按姓名搜索中心人物，空关键词恢复名册。 */
+/** 输入时先用完整名册即时过滤，清空关键词时恢复全部可选择的人物。 */
+function filterCenterPeople(value) {
+  candidateRequest += 1
+  centerKeyword.value = value
+  centerCandidates.value = data.people.value.filter(person => matchesPersonSearch(person, value))
+}
+
+/** 显式搜索补充最新候选；保留已读名册中超出接口单页上限的匹配项。 */
 async function searchCenterPeople() {
-  try { centerCandidates.value = centerKeyword.value.trim() ? await data.searchCenterCandidates(centerKeyword.value) : data.people.value.slice(0, 30) }
-  catch (error) { showError(error) }
+  const request = ++candidateRequest
+  if (!centerKeyword.value.trim()) return
+  try {
+    const remote = await data.searchCenterCandidates(centerKeyword.value)
+    if (request !== candidateRequest || !centerModalOpen.value) return
+    const ids = new Set(remote.map(person => person.id))
+    centerCandidates.value = [...remote, ...centerCandidates.value.filter(person => !ids.has(person.id))]
+  } catch (error) {
+    if (request === candidateRequest && centerModalOpen.value) showError(error)
+  }
 }
 
 /** 确认人物后再关闭选择弹窗，保留接口失败时的可恢复入口。 */
 async function confirmCenterPerson() {
-  if (!selectedCenterCandidate.value) return
+  if (!selectedCenterCandidate.value || changingCenter.value) return
   const view = pendingView.value
-  if (await applyCenterPerson(selectedCenterCandidate.value.id)) {
-    centerModalOpen.value = false
-    if (view !== 'mainline') await requestView(view)
+  changingCenter.value = true
+  try {
+    if (await applyCenterPerson(selectedCenterCandidate.value.id)) {
+      centerModalOpen.value = false
+      if (view !== 'mainline') await requestView(view)
+    }
+  } finally {
+    changingCenter.value = false
   }
 }
 
@@ -274,6 +347,8 @@ async function applyCenterPerson(personId, targetView = 'mainline', recordHistor
 
 /** 从搜索或人物详情开始新的中心浏览。 */
 async function focusPerson(personId) {
+  directoryOpen.value = false
+  pendingLocation = null
   if (await applyCenterPerson(personId)) { interactions.searchResults.value = []; searchHasRun.value = false }
 }
 
@@ -305,7 +380,7 @@ async function requestView(view) {
   if (view === 'mainline') graph = readingMode.value === 'paternal'
     ? await data.loadPaternalGraph(centerId, paternalAncestorDepth.value, paternalBranchDepth.value)
     : await data.loadMainlineGraph(centerId, ancestorDepth.value, descendantDepth.value)
-  else if (view === 'inlaw') graph = await data.loadInlawGraph(centerId, selectedSpouseOption.value.person.id, branchDepth.value)
+  else if (view === 'inlaw') graph = await data.loadInlawGraph(centerId, selectedSpouseOption.value.person.id, branchDepth.value, selectedSpouseOption.value.family_unit_id)
   else if (view === 'bridge') graph = await data.loadBridgeGraph(centerId, selectedSpouseOption.value.person.id, Math.min(branchDepth.value, 6), selectedSpouseOption.value.family_unit_id)
   else if (view === 'branch') graph = await data.loadBranchGraph(selectedFamilyOption.value ? 'familyUnit' : 'person', selectedFamilyOption.value?.family_unit_id || centerId, branchDepth.value)
   else if (view === 'overview') graph = await data.loadOverviewGraph('all', 1000)
@@ -327,6 +402,12 @@ async function refreshView() {
   // 选择器先由 v-model 更新；读取失败时恢复已实际载入的范围，避免用新范围切旧源图。
   if (!loaded && request === viewRequest) depthSettings.forEach((setting, index) => { setting.value = appliedDepths[index] })
   return loaded
+}
+
+/** 已在联姻桥接中切换配偶时保留桥接视图。 */
+function chooseParameters(mode) {
+  if (mode === 'family') openParameterModal(mode, 'branch')
+  else openParameterModal(mode, interactions.selectedView.value === 'bridge' ? 'bridge' : 'inlaw')
 }
 
 /** 按业务类型展示配偶或家庭选择器。 */
@@ -401,13 +482,19 @@ async function handleCapsuleClick(capsule) {
 // --- 工具面板与资料刷新 --- //
 
 /** 先展示已读人物，再补齐照片与当前会话的编辑权限。 */
-async function selectPerson(person) {
+async function selectPerson(person, onLeft = false) {
   const request = ++personRequest
+  drawerLeft.value = onLeft
+  loadingPerson.value = true
   interactions.selectPerson(person)
   try {
     const detail = await getPersonDetail(person.id)
     if (request === personRequest && interactions.selectedPersonId.value === person.id) interactions.selectPerson({ ...person, ...detail })
-  } catch (error) { if (request === personRequest) showError(error) }
+  } catch (error) {
+    if (request === personRequest && interactions.selectedPersonId.value === person.id) showError(error)
+  } finally {
+    if (request === personRequest) loadingPerson.value = false
+  }
 }
 
 /** 以已验证的本人或管理员权限打开人物资料编辑。 */
@@ -433,6 +520,10 @@ async function openAdminPanel() { interactions.isAdminPanelOpen.value = true; aw
 
 /** 更新资料后重建上下文，删除当前人物则回到选择入口。 */
 async function refreshAfterChanges() {
+  const selectedId = interactions.selectedPersonId.value
+  const spouse = selectedSpouseOption.value
+  const family = selectedFamilyOption.value
+  const wasCenterFamily = familyOptions.value.some(option => option.family_unit_id === family?.family_unit_id)
   await data.loadPeople()
   const personId = data.centerPersonId.value
   if (!personId || !data.people.value.some(person => person.id === personId)) {
@@ -440,13 +531,23 @@ async function refreshAfterChanges() {
     data.centerContext.value = null
     data.graph.value = { nodes: [], edges: [], warnings: [], view_mode: 'mainline', view_context: null }
     interactions.clearSelection()
-    openCenterModal()
+    if (!manageOpen.value && data.people.value.length) openCenterModal()
     return
   }
-  await data.loadCenterContext(personId)
-  selectedSpouseOption.value = null
-  selectedFamilyOption.value = null
-  await refreshView()
+  const context = await data.loadCenterContext(personId)
+  if (!context) return
+  // 资料更新不应让多婚用户每次都重新选家庭，也不能换到同一伴侣的其他家庭。
+  selectedSpouseOption.value = spouseOptions.value.find(option =>
+    option.person.id === spouse?.person.id && option.family_unit_id === spouse.family_unit_id) || null
+  selectedFamilyOption.value = wasCenterFamily
+    ? familyOptions.value.find(option => option.family_unit_id === family.family_unit_id) || null
+    : family
+  const view = interactions.selectedView.value
+  const removedRoot = (['inlaw', 'bridge'].includes(view) && !selectedSpouseOption.value) ||
+    (view === 'branch' && wasCenterFamily && !selectedFamilyOption.value)
+  const loaded = removedRoot ? await requestView('mainline') : await refreshView()
+  const selected = data.people.value.find(person => person.id === selectedId)
+  if (loaded && selected) await selectPerson(selected, drawerLeft.value)
 }
 
 /** 从已确认的接口错误结构提取可显示的错误信息。 */
@@ -454,90 +555,39 @@ function showError(error) { data.errorMessage.value = error.response?.data?.deta
 
 /** 加载真实名册并恢复有效中心人物，不在有绑定时弹出重复选择器。 */
 onMounted(async () => {
+  document.addEventListener('keydown', handleEscape)
   await data.loadPeople()
   const stored = localStorage.getItem('familytree:centerPersonId')
   const bound = props.currentUser?.person_id
   const candidate = [stored, bound].find(id => id && data.people.value.some(person => person.id === id))
   if (candidate) await applyCenterPerson(candidate)
-  else openCenterModal()
+  else if (data.people.value.length) openCenterModal()
 })
+onBeforeUnmount(() => document.removeEventListener('keydown', handleEscape))
 </script>
 
 <style scoped>
-.family-graph-view { height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--paper); }
-.workspace { min-height: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 18px; padding: 22px; }
-.workspace.has-detail { grid-template-columns: 220px minmax(0, 1fr) 312px; }
-.left-rail { min-height: 0; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; scrollbar-width: thin; padding-right: 2px; }
-.status-card { padding: 5px 2px 16px; border-bottom: 1px solid var(--line); }
-.eyebrow { color: var(--copper); font-size: 10px; letter-spacing: .08em; }
-.status-card > strong { display: block; font-size: 24px; font-weight: 550; margin-top: 15px; letter-spacing: -.04em; }
-.status-card > p { color: var(--muted); font-size: 12px; line-height: 1.8; margin: 10px 0 18px; }
-.observer { display: flex; align-items: center; gap: 10px; }
-.observer-avatar { flex-shrink: 0; display: grid; place-items: center; width: 38px; height: 42px; background: #e4ebe0; color: var(--green); border-radius: 9px; font: 22px 'SimSun', serif; }
-.observer div { min-width: 0; }
-.observer small { display: block; font-size: 9px; color: var(--muted); }
-.observer b { display: block; margin-top: 4px; font-size: 14px; font-weight: 550; }
-.observer button { margin-left: auto; padding: 5px; color: var(--green); font-size: 11px; border: 0; background: transparent; }
-.scope-summary { display: flex; gap: 14px; margin-top: 20px; font-size: 11px; color: var(--muted); }
-.scope-summary b { font-size: 18px; font-weight: 500; color: var(--ink); margin-right: 3px; }
-.context-hint { display: block; margin-top: 9px; font-size: 10px; color: #879488; line-height: 1.6; }
-.explore-card { padding: 16px; background: #ffffffae; border: 1px solid var(--line); border-radius: 12px; }
-.reading-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: #f5f7f1; margin: 0 0 12px; }
-.reading-switch button { min-width: 0; padding: 8px 3px; border: 0; border-radius: 6px; color: var(--muted); background: transparent; font: inherit; font-size: 11px; cursor: pointer; }
-.reading-switch button[aria-pressed="true"] { color: #fff; background: var(--green); }
-.reading-switch button:disabled { opacity: .5; cursor: wait; }
-.reading-note { margin: 0 0 12px; color: var(--muted); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
-.paternal-controls { margin-bottom: 12px; }
-.branch-browser { flex-shrink: 0; }
-.branch-count { margin: 0 0 10px; color: var(--muted); font-size: 11px; }
-.branch-options { display: grid; gap: 5px; max-height: 280px; overflow-y: auto; }
-.branch-options button { display: grid; gap: 5px; width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: #fff; text-align: left; cursor: pointer; }
-.branch-options button[aria-expanded="true"] { border-color: var(--green); background: var(--green-soft); }
-.branch-options strong { font-size: 11px; font-weight: 550; overflow-wrap: anywhere; }
-.branch-options span { color: var(--muted); font-size: 10px; }
-h3 { margin: 0 0 14px; font-size: 12px; font-weight: 600; color: var(--ink); }
-.depth-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-label { display: grid; gap: 7px; color: var(--muted); font-size: 10px; }
-select { min-width: 0; width: 100%; padding: 8px 3px; font-size: 11px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); }
-.context-button { width: 100%; display: flex; justify-content: space-between; align-items: center; margin-top: 13px; padding: 11px 0; text-align: left; font-size: 11px; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--green); }
-.navigation-actions { display: flex; justify-content: space-between; gap: 6px; margin-top: 10px; }
-.navigation-actions button, .overview-scope button { border: 0; background: transparent; color: var(--green); font-size: 10px; padding: 5px 0; }
-.navigation-actions button:disabled { color: #afb8af; cursor: default; }
-.overview-scope p { color: var(--muted); font-size: 11px; line-height: 1.7; margin: 0; }
-.error-card { padding: 12px; display: flex; align-items: flex-start; gap: 5px; color: #9a4b40; background: #fff2ed; border: 1px solid #efd9d1; border-radius: 10px; font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
-.error-card button { margin-left: auto; border: 0; background: transparent; color: #9a4b40; }
-.search-results { display: grid; align-content: start; gap: 5px; }
-.section-heading { display: flex; justify-content: space-between; }
-.section-heading button { border: 0; background: transparent; color: var(--muted); }
-.section-heading h3 { margin: 0 0 5px; }
-.section-heading h3 small { margin-left: 6px; color: var(--muted); }
-.search-results > button { display: flex; justify-content: space-between; gap: 8px; padding: 11px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: #fff; font-size: 12px; text-align: left; }
-.search-results > button:hover { background: var(--green-soft); border-color: #b4cbb9; }
-.search-results small { color: var(--muted); font-size: 10px; }
-.search-results p, .warning-card p { color: var(--muted); font-size: 11px; line-height: 1.7; }
-.warning-card { padding: 14px; border: 1px solid #e7dfc9; background: #faf6e8; border-radius: 10px; }
-.warning-card h3 { margin-bottom: 8px; }
-.archive-note { margin: auto 0 0; padding: 24px 4px 8px; color: #a0a99e; line-height: 1.9; font: 12px/1.9 'SimSun', serif; }
-.canvas-area { min-height: 0; width: 100%; height: 100%; }
-@media (max-width: 1250px) { .workspace { padding: 16px; gap: 14px; grid-template-columns: 195px minmax(0, 1fr); } .workspace.has-detail { grid-template-columns: 180px minmax(0, 1fr) 312px; } }
-@media (max-width: 1040px) { .workspace.has-detail { grid-template-columns: 195px minmax(0, 1fr); } }
-@media (max-width: 900px) {
-  .family-graph-view { height: auto; min-height: 100dvh; grid-template-rows: auto 1fr; }
-  .workspace, .workspace.has-detail { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(520px, 70dvh); padding: 14px; }
-  .left-rail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; overflow: visible; padding: 0; gap: 12px; }
-  .status-card { padding: 0; border: 0; }
-  .status-card > strong { font-size: 21px; margin-top: 8px; }
-  .status-card > p { margin: 7px 0 9px; font-size: 11px; }
-  .observer, .context-hint, .archive-note { display: none; }
-  .scope-summary { margin-top: 8px; }
-  .explore-card { padding: 11px; }
-  .explore-card h3 { margin-bottom: 8px; }
-  .context-button { margin-top: 7px; padding-block: 7px; }
-  .search-results, .warning-card, .error-card { grid-column: 1 / -1; }
-  .branch-browser { grid-column: 1 / -1; }
-  .branch-options { grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 160px; }
-  .search-results { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .section-heading, .search-results > p { grid-column: 1 / -1; }
+.family-graph-view { --rail-width: 250px; height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); background: var(--paper); }
+.workspace { min-height: 0; position: relative; display: grid; grid-template-columns: var(--rail-width) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.focus-reading { grid-template-rows: minmax(0, 1fr); }
+.focus-reading .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.focus-reading :deep(.view-tabs) { display: none; }
+@media (min-width: 941px) {
+  .dock-left { left: calc(var(--rail-width) + 19px); right: auto; }
+  .focus-reading .dock-left { left: 19px; }
 }
-@media (max-width: 430px) { .workspace, .workspace.has-detail { padding: 10px; gap: 12px; } .left-rail { grid-template-columns: minmax(0, 1fr); } .scope-summary { margin-top: 6px; } .status-card > p { margin-bottom: 3px; } }
+.graph-notices { position: absolute; left: 24px; top: 72px; max-width: min(390px, calc(100% - 48px)); display: grid; gap: 6px; font-size: 13px; line-height: 1.7; box-shadow: var(--float-shadow); }
+.error-card, .warning-card { padding: 9px 13px; border: 1px solid #efd9d1; border-radius: 9px; background: #fff2ed; color: #913f30; overflow-wrap: anywhere; max-height: 38dvh; overflow-y: auto; }
+.error-card { display: flex; align-items: center; gap: 8px; }
+.error-card button { margin-left: auto; display: flex; border: 0; color: inherit; background: transparent; }
+.warning-card { background: #fff9e9; color: #806034; border-color: #e4d2ae; }
+summary { cursor: pointer; }
+.warning-card p { margin-block: 5px; }
+@media (max-width: 1250px) { .family-graph-view { --rail-width: 224px; } }
+@media (max-width: 1020px) { .family-graph-view { --rail-width: 210px; } }
+@media (max-width: 940px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .graph-notices { left: 14px; max-width: calc(100% - 28px); }
+}
+@media (max-height: 520px) { .graph-notices { top: 48px; } }
 </style>

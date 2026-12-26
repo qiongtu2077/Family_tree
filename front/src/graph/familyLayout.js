@@ -5,24 +5,40 @@
 import { CHANNEL_GAP, analyzeCrossings, createRoutingChannels, findFreeColumn, findFreeRow, reserveRouteSegment } from './routing.js'
 
 const SIZE = { width: 140, height: 52 }
-const PARTNER_GAP = 36
-const BLOCK_GAP = 68
-const LEVEL_GAP = 160
+// 横排会交换坐标轴，先为竖向相邻的人物留出足够间距，缩短代际通道。
+const SPACING = {
+  vertical: { partner: 42, sibling: 52, family: 88, level: 136 },
+  horizontal: { partner: 70, sibling: 90, family: 136, level: 90 }
+}
 const ROUTE_GAP = 18
 const THEME = {
-  fill: '#fffefa', stroke: '#c5cec8', text: '#203b32',
-  child: '#8b9e94', spouse: '#b88753', capsule: '#f0f5ef'
+  fill: '#fffefa', stroke: '#aebfb7', text: '#243f39', center: '#175e52',
+  child: '#79968d', spouse: '#b4824a', capsule: '#fffdf7'
 }
 
 // --- 对外入口与关系建模 --- //
 
 /** 根据五图投影建立布局，并把旁支入口放到独立的导航区域。 */
-export function createFamilyLayout(graph) {
+export function createFamilyLayout(graph, { direction = 'vertical' } = {}) {
   const complete = buildModel(graph)
   const model = selectProjection(complete)
-  const layout = model.mode === 'overview' ? layoutOverview(model) : layoutFormal(model)
-  appendCapsules(layout, complete, model)
+  const base = SPACING[direction]
+  model.spacing = graph.overview_branches?.collapsedPersonCount
+    ? { ...base, family: direction === 'vertical' ? 42 : 88 }
+    : base
+  let layout = model.mode === 'overview' ? layoutOverview(model) : layoutFormal(model)
   layout.crossings = analyzeCrossings(layout)
+  // 只在小型全景确有交叉时尝试第二种伴侣朝向和较宽间距。使用实际布线交叉数
+  // 取舍，保持同胞排行不变；大图不重复执行全量排布。
+  if (model.mode === 'overview' && model.people.size <= 80 && model.families.length <= 80 && layout.crossings.length) {
+    for (const variant of [{ reverseGroups: true }, { spacing: base, passes: 8 }, { spacing: base, reverseGroups: true, passes: 8 }]) {
+      const alternate = layoutOverview({ ...model, ...variant })
+      alternate.crossings = analyzeCrossings(alternate)
+      if (alternate.crossings.length < layout.crossings.length) layout = alternate
+      if (!layout.crossings.length) break
+    }
+  }
+  appendCapsules(layout, complete, model)
   return layout
 }
 
@@ -74,7 +90,10 @@ function buildModel(graph) {
   const orderedFamilies = [...families.values()].sort(compareFamilies)
   for (const family of orderedFamilies) {
     family.partners.sort((a, b) => comparePeople(people.get(a), people.get(b)))
-    family.children = new Map([...family.children].sort(([a], [b]) => comparePeople(people.get(a), people.get(b))))
+    // 录入的正排行优先，0 表示未指定。出生日期只用于补齐同序或未指定的情况。
+    family.children = new Map([...family.children].sort(([a, left], [b, right]) =>
+      (left.metadata?.birthOrder || Infinity) - (right.metadata?.birthOrder || Infinity) ||
+      comparePeople(people.get(a), people.get(b))))
   }
   return {
     mode: graph.view_mode || 'mainline', context: graph.view_context || {},
@@ -95,7 +114,7 @@ function isPartnerFamily(family) {
 
 /** 使用稳定字段排序人物，避免接口节点顺序改变布局。 */
 function comparePeople(a, b) {
-  return String(a.birth_date || '').localeCompare(String(b.birth_date || '')) ||
+  return String(a.birth_date || '\uffff').localeCompare(String(b.birth_date || '\uffff')) ||
     a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id)
 }
 
@@ -232,6 +251,78 @@ function rankDependencies(outgoing) {
   return { ranks, cyclic }
 }
 
+/** 双向传播相邻代距，让记录深浅不同的姻亲家系在结亲处对齐。 */
+function alignGenerations(outgoing, ranks) {
+  const neighbors = new Map([...outgoing.keys()].map(id => [id, []]))
+  for (const [parent, targets] of outgoing) {
+    for (const child of targets) {
+      neighbors.get(parent).push([child, 1])
+      neighbors.get(child).push([parent, -1])
+    }
+  }
+  const levels = new Map()
+  for (const root of neighbors.keys()) {
+    if (levels.has(root)) continue
+    const queue = [root]
+    levels.set(root, 0)
+    let first = 0
+    let consistent = true
+    for (const id of queue) {
+      for (const [next, delta] of neighbors.get(id)) {
+        const level = levels.get(id) + delta
+        if (levels.has(next)) {
+          if (levels.get(next) !== level) consistent = false
+        } else {
+          levels.set(next, level)
+          first = Math.min(first, level)
+          queue.push(next)
+        }
+      }
+    }
+    // 跨代婚姻或不同代际的生养关系无法同时相邻时，沿用满足亲子先后的拓扑层级。
+    if (consistent) for (const id of queue) ranks.set(id, levels.get(id) - first)
+  }
+}
+
+/** 树状伴侣关系中，同一人的各段关系放在近旁，两侧家庭各自向外延伸。 */
+function arrangePartners(members, families) {
+  const adjacent = new Map(members.map(id => [id, new Set()]))
+  const descendants = new Map(members.map(id => [id, 0]))
+  for (const family of families) {
+    for (const id of family.partners) {
+      if (descendants.has(id)) descendants.set(id, descendants.get(id) + family.children.size)
+    }
+    if (family.partners.length !== 2) continue
+    const [a, b] = family.partners
+    if (adjacent.has(a) && adjacent.has(b)) {
+      adjacent.get(a).add(b)
+      adjacent.get(b).add(a)
+    }
+  }
+  const degree = id => adjacent.get(id).size
+  const order = new Map(members.map((id, index) => [id, index]))
+  // 多家长共育不等于多次婚配。只对能由实际双人连接还原的树状分组重新排序。
+  if (members.some(id => !degree(id)) || members.reduce((sum, id) => sum + degree(id), 0) !== 2 * (members.length - 1)) return
+  const root = members.reduce((best, id) => degree(id) > degree(best) ? id : best)
+  const visited = new Set()
+  const left = []
+  const right = []
+  const queue = [{ id: root, side: null }]
+  for (const { id, side } of queue) {
+    if (visited.has(id)) continue
+    visited.add(id)
+    if (side) side.push(id)
+    const neighbors = [...adjacent.get(id)].filter(next => !visited.has(next))
+      .sort((a, b) => degree(b) - degree(a) || descendants.get(b) - descendants.get(a) || order.get(a) - order.get(b))
+    for (const [index, next] of neighbors.entries()) {
+      // 若两个中心家庭之间直接相连，其他成员尽量放到两端，防止两侧的家庭交错。
+      const wing = side || (degree(neighbors[0]) > 1 ? (index === 0 ? right : left) : index % 2 ? right : left)
+      queue.push({ id: next, side: wing })
+    }
+  }
+  if (visited.size === members.length) members.splice(0, members.length, ...left.reverse(), root, ...right)
+}
+
 /** 仅接受不破坏亲子 DAG 的伴侣同层约束，避免跨代婚姻把后代提升。 */
 function partnerBlocks(model) {
   let roots = new Map([...model.people.keys()].map(id => [id, id]))
@@ -241,7 +332,9 @@ function partnerBlocks(model) {
     for (const id of family.partners.slice(1)) mergeRoots(candidate, family.partners[0], id)
     if (!rankDependencies(lineageDependencies(model, candidate)).cyclic) roots = candidate
   }
-  const { ranks, cyclic } = rankDependencies(lineageDependencies(model, roots))
+  const dependencies = lineageDependencies(model, roots)
+  const { ranks, cyclic } = rankDependencies(dependencies)
+  if (!cyclic) alignGenerations(dependencies, ranks)
   const groups = new Map()
   for (const id of model.people.keys()) {
     const root = findRoot(roots, id)
@@ -262,7 +355,10 @@ function partnerBlocks(model) {
         return (ai < 0 ? preferred.length : ai) - (bi < 0 ? preferred.length : bi)
       })
     }
-    const block = { id, members, rank: ranks.get(id), width: members.length * SIZE.width + (members.length - 1) * PARTNER_GAP, x: 0 }
+    if (members.length > 2 && !['bridge', 'inlaw'].includes(model.mode)) arrangePartners(members, model.families)
+    if (model.reverseGroups) members.reverse()
+    const step = SIZE.width + model.spacing.partner
+    const block = { id, members, rank: ranks.get(id), step, width: SIZE.width + (members.length - 1) * step, x: 0 }
     blocks.push(block)
     members.forEach(personId => byPerson.set(personId, block))
   }
@@ -271,7 +367,7 @@ function partnerBlocks(model) {
 
 /** 返回人物在其伴侣块中的局部横向坐标。 */
 function memberOffset(block, id) {
-  return -block.width / 2 + SIZE.width / 2 + block.members.indexOf(id) * (SIZE.width + PARTNER_GAP)
+  return -block.width / 2 + SIZE.width / 2 + block.members.indexOf(id) * block.step
 }
 
 /** 为桥接两侧同胞指定相对顺序，中心夫妻始终位于两边家族之间。 */
@@ -299,7 +395,7 @@ function bridgeSides(model, central) {
 }
 
 /** 计算当前块通过上行或下行家庭连接期望对齐的位置。 */
-function desiredBlockX(block, families, byPerson, descending) {
+function desiredBlockX(block, families, byPerson, descending, orderOnly = false) {
   const desired = []
   for (const family of families) {
     if (!family.partners.length) continue
@@ -309,7 +405,7 @@ function desiredBlockX(block, families, byPerson, descending) {
     }, 0) / family.partners.length
     for (const childId of family.children.keys()) {
       const child = byPerson.get(childId)
-      if (descending && child === block) desired.push(parentX - memberOffset(block, childId))
+      if (descending && child === block) desired.push(parentX - (orderOnly ? 0 : memberOffset(block, childId)))
       if (!descending) {
         const ownParents = family.partners.filter(id => byPerson.get(id) === block)
         if (ownParents.length) {
@@ -322,15 +418,30 @@ function desiredBlockX(block, families, byPerson, descending) {
   return desired.length ? desired.reduce((sum, value) => sum + value, 0) / desired.length : block.x
 }
 
-/** 按真实块宽度压紧一层，保证任何人物卡片不重叠。 */
-function compactLayer(layer, desired) {
-  let previous = null
-  for (const block of layer) {
-    block.x = Math.max(desired.get(block.id), previous ? previous.x + (previous.width + block.width) / 2 + BLOCK_GAP : -Infinity)
-    previous = block
+/** 用保序回归压紧相邻冲突块，已经对齐的独立家庭不会被整层的偏移量拖走。 */
+function compactLayer(layer, desired, spacing) {
+  const runs = []
+  let offset = 0
+  for (const [index, block] of layer.entries()) {
+    const previous = layer[index - 1]
+    if (previous) {
+      const siblings = block.origin && block.origin === previous.origin
+      offset += (previous.width + block.width) / 2 + (siblings ? spacing.sibling : spacing.family)
+    }
+    // 扣除必须保留的卡片和间距后，只需让剩余坐标单调不减。
+    block.offset = offset
+    const run = { start: index, end: index, sum: desired.get(block.id) - offset, count: 1 }
+    while (runs.length && runs.at(-1).sum / runs.at(-1).count > run.sum / run.count) {
+      const merged = runs.pop()
+      run.start = merged.start
+      run.sum += merged.sum
+      run.count += merged.count
+    }
+    runs.push(run)
   }
-  const correction = layer.reduce((sum, block) => sum + desired.get(block.id) - block.x, 0) / layer.length
-  for (const block of layer) block.x += correction
+  for (const run of runs) {
+    for (let index = run.start; index <= run.end; index += 1) layer[index].x = layer[index].offset + run.sum / run.count
+  }
 }
 
 /** 统计横向范围同时重叠的通道峰值，分处两端的独立分支可以复用同一高度。 */
@@ -361,20 +472,61 @@ function positionBlocks(model, grouping) {
     if (!layers.has(block.rank)) layers.set(block.rank, [])
     layers.get(block.rank).push(block)
     block.side = block.members.reduce((sum, id) => sum + (sides.get(id) || 0), 0) / block.members.length
+    const origins = incoming.get(block.id)
+    // 双方各有原生家庭的伴侣块保持双向重心排序，不能只按某一方的排行固定位置。
+    if (origins.length === 1) {
+      block.origin = origins[0]
+      block.order = [...block.origin.children.keys()].findIndex(id => grouping.byPerson.get(id) === block)
+    }
   }
   const ranks = [...layers.keys()].sort((a, b) => a - b)
   for (const layer of layers.values()) {
     layer.sort((a, b) => a.side - b.side || comparePeople(model.people.get(a.members[0]), model.people.get(b.members[0])))
-    compactLayer(layer, new Map(layer.map(block => [block.id, 0])))
+    compactLayer(layer, new Map(layer.map(block => [block.id, 0])), model.spacing)
   }
-  for (let pass = 0; pass < 8; pass += 1) {
+  for (let pass = 0; pass < (model.passes ?? 9); pass += 1) {
     const descending = pass % 2 === 0
     for (const rank of descending ? ranks : [...ranks].reverse()) {
       const layer = layers.get(rank)
       const neighbors = descending ? incoming : outgoing
       const desired = new Map(layer.map(block => [block.id, desiredBlockX(block, neighbors.get(block.id), grouping.byPerson, descending)]))
-      layer.sort((a, b) => a.side - b.side || desired.get(a.id) - desired.get(b.id) || a.id.localeCompare(b.id))
-      compactLayer(layer, desired)
+      // 以同胞的平均目标决定整组位置，组内按已录排行保序；桥接两侧仍优先分开。
+      const cohorts = new Map()
+      for (const block of layer) {
+        const key = block.origin || block
+        if (!cohorts.has(key)) cohorts.set(key, { sum: 0, count: 0 })
+        const group = cohorts.get(key)
+        group.sum += descending ? desiredBlockX(block, neighbors.get(block.id), grouping.byPerson, true, true) : desired.get(block.id)
+        group.count += 1
+      }
+      for (const block of layer) {
+        const group = cohorts.get(block.origin || block)
+        block.sortX = group.sum / group.count
+      }
+      if (descending && rank > 0) {
+        // 祖辈记录较少的一方在本层没有上行约束，靠近子女的联姻对象摆放，
+        // 避免从整排同辈的一端跨到中央。左右顺序跟随下一代的实际伴侣位置。
+        for (const block of layer) {
+          if (incoming.get(block.id).length) continue
+          const targets = []
+          for (const family of outgoing.get(block.id)) {
+            for (const childId of family.children.keys()) {
+              const child = grouping.byPerson.get(childId)
+              if (child.members.length < 2) continue
+              for (const other of incoming.get(child.id)) {
+                const relative = other.partners.length && grouping.byPerson.get(other.partners[0])
+                if (!relative || relative.rank !== rank || !incoming.get(relative.id).length) continue
+                const spouseId = child.members.find(id => id !== childId && other.children.has(id))
+                if (spouseId) targets.push(relative.sortX + Math.sign(memberOffset(child, childId) - memberOffset(child, spouseId)))
+              }
+            }
+          }
+          if (targets.length) block.sortX = targets.reduce((sum, x) => sum + x, 0) / targets.length
+        }
+      }
+      layer.sort((a, b) => a.side - b.side || a.sortX - b.sortX ||
+        (a.origin?.id || a.id).localeCompare(b.origin?.id || b.id) || a.order - b.order || a.id.localeCompare(b.id))
+      compactLayer(layer, desired, model.spacing)
     }
   }
   const familyTracks = new Map(ranks.map(rank => [rank, new Map()]))
@@ -391,12 +543,12 @@ function positionBlocks(model, grouping) {
   const rowY = new Map()
   let y = 0
   ranks.forEach((rank, index) => {
-    if (index === 0) y = rank * LEVEL_GAP
+    if (index === 0) y = rank * model.spacing.level
     else {
       const previous = ranks[index - 1]
-      const tracks = peakRoutingTracks([...familyTracks.get(previous).values(), ...familyTracks.get(rank).values()])
+      const tracks = peakRoutingTracks([...new Map([...familyTracks.get(previous), ...familyTracks.get(rank)]).values()])
       // 代距容纳本层出线与下一层入口的独立轨道，人物多或家庭密集时不把线挤进卡片。
-      y += Math.max((rank - previous) * LEVEL_GAP, SIZE.height + ROUTE_GAP * 2 + tracks * CHANNEL_GAP)
+      y += Math.max((rank - previous) * model.spacing.level, SIZE.height + ROUTE_GAP * 2 + tracks * CHANNEL_GAP)
     }
     rowY.set(rank, y)
   })
@@ -470,7 +622,7 @@ function layoutOverview(model) {
 // --- 显式正交布线 --- //
 
 /** 返回人物节点和线段锚点的实际边界。 */
-function layoutBounds(nodes) {
+export function layoutBounds(nodes) {
   if (!nodes.length) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 }
   let minX = Infinity
   let minY = Infinity
@@ -498,7 +650,7 @@ function addSegment(layout, id, start, end, details) {
   layout.edges.push({
     id, source: id + ':start', target: id + ':end', type: 'line', label: '', ...details,
     routeId: id, routeOwnerId: details.familyId, routingPart: 0,
-    style: { stroke: details.relation === 'spouse' ? THEME.spouse : THEME.child, lineWidth: details.relation === 'spouse' ? 1.8 : 1.5, endArrow: false, lineAppendWidth: 6, ...(dashed ? { lineDash: [5, 4] } : {}) }
+    style: { stroke: details.relation === 'spouse' ? THEME.spouse : THEME.child, lineWidth: details.relation === 'spouse' ? 2 : 1.7, lineCap: 'round', endArrow: false, lineAppendWidth: 6, ...(dashed ? { lineDash: [5, 4] } : {}) }
   })
 }
 
@@ -519,11 +671,19 @@ function requestPersonPort(requests, personId, familyId) {
 }
 
 /** 沿人物顶边或底边分配稳定端口，并预留短引线防止后来家庭占用。 */
-function allocatePersonPorts(channels, requests, positions, side) {
+function allocatePersonPorts(channels, requests, positions, side, families) {
   const result = new Map()
   for (const [personId, familyIds] of requests) {
     const person = positions.get(personId)
-    const ids = [...familyIds].sort()
+    // 连接左侧目标的线从更左的端口出发，两端顺序一致可消除扇出时的交叉。
+    const destinations = new Map()
+    for (const id of familyIds) {
+      const family = families.get(id)
+      const targets = side > 0 ? [...family.children.keys()] : family.partners.filter(parent => parent !== personId)
+      const x = targets.reduce((sum, target) => sum + positions.get(target).x, 0)
+      destinations.set(id, targets.length ? x / targets.length : person.x)
+    }
+    const ids = [...familyIds].sort((a, b) => destinations.get(a) - destinations.get(b) || a.localeCompare(b))
     const step = Math.min(8, (SIZE.width - 32) / Math.max(1, ids.length - 1))
     ids.forEach((familyId, index) => {
       const point = { x: person.x + (index - (ids.length - 1) / 2) * step, y: person.y + side * SIZE.height / 2 }
@@ -558,8 +718,9 @@ function prepareFamilyRouting(model, positions, nodes) {
       for (const parentId of family.partners) requestPersonPort(topRequests, parentId, family.id)
     }
   }
-  const top = allocatePersonPorts(channels, topRequests, positions, -1)
-  const bottom = allocatePersonPorts(channels, bottomRequests, positions, 1)
+  const families = new Map(model.families.map(family => [family.id, family]))
+  const top = allocatePersonPorts(channels, topRequests, positions, -1, families)
+  const bottom = allocatePersonPorts(channels, bottomRequests, positions, 1, families)
   for (const families of pairs.values()) {
     const step = Math.min(8, (SIZE.height - 16) / Math.max(1, families.length - 1))
     families.forEach((family, index) => {
@@ -573,10 +734,12 @@ function prepareFamilyRouting(model, positions, nodes) {
       reserveRouteSegment(channels, { x: partners[0].x + SIZE.width / 2, y }, { x: partners[1].x - SIZE.width / 2, y }, family.id, 'port')
     })
   }
-  // 先保护全部家庭的出发引线，再布长干；否则先布的长干会占用后来家庭必经的接头。
+  const routing = { channels, top, bottom, pairRows, pairCenters, directFamilies }
+  const rows = planGenerationRows(model, positions, routing)
+  // 只保护到实际横接行；把整列保留到子女顶边会使另一支的子女入口无故回绕。
   for (const family of model.families) {
     if (!family.children.size) continue
-    const childTop = Math.min(...[...family.children.keys()].map(id => positions.get(id).y - SIZE.height / 2))
+    const childTop = rows.get(family.id) ?? Math.min(...[...family.children.keys()].map(id => positions.get(id).y - SIZE.height / 2))
     if (directFamilies.has(family.id)) {
       const x = pairCenters.get(family.id)
       reserveRouteSegment(channels, { x, y: pairRows.get(family.id) }, { x, y: childTop }, family.id, 'potential')
@@ -585,7 +748,7 @@ function prepareFamilyRouting(model, positions, nodes) {
       reserveRouteSegment(channels, port, { x: port.x, y: childTop }, family.id, 'potential')
     }
   }
-  return { channels, top, bottom, pairRows, pairCenters, directFamilies }
+  return { ...routing, rows }
 }
 
 /** 联合规划人物顶端入口的列和横接行，扩展搜索范围直至两条轨道同时可用。 */
@@ -614,10 +777,67 @@ function planTopPort(channels, familyId, port, destinationY) {
   }
 }
 
+/** 在相邻两代间先排好水平通道，让外侧子女的长连线避开内侧子女的短支线。 */
+function planGenerationRows(model, positions, routing) {
+  const bands = new Map()
+  for (const family of model.families) {
+    if (!family.children.size || (!routing.directFamilies.has(family.id) && family.partners.length !== 1)) continue
+    const parent = positions.get(family.partners[0])
+    const children = [...family.children.keys()]
+    if (children.some(id => positions.get(id).generation !== parent.generation + 1)) continue
+    const start = routing.pairCenters.get(family.id) ?? routing.bottom.get(family.id).get(family.partners[0]).x
+    const ends = children.map(id => routing.top.get(family.id).get(id).x)
+    const left = Math.min(start, ...ends)
+    const right = Math.max(start, ...ends)
+    if (right - left < 0.01) continue
+    if (!bands.has(parent.y)) bands.set(parent.y, [])
+    bands.get(parent.y).push({ id: family.id, start, ends, left, right, childY: positions.get(children[0]).y, priority: 0 })
+  }
+  const rows = new Map()
+  for (const [parentY, spans] of bands) {
+    // 覆盖另一条线的子女入口时应靠上，覆盖其父母出口时应靠下。
+    const precedes = new Map(spans.map(span => [span, []]))
+    for (const [index, a] of spans.entries()) {
+      for (const b of spans.slice(index + 1)) {
+        if (a.right < b.left || b.right < a.left) continue
+        const score = b.ends.filter(x => x >= a.left && x <= a.right).length - Number(b.start >= a.left && b.start <= a.right)
+          - a.ends.filter(x => x >= b.left && x <= b.right).length + Number(a.start >= b.left && a.start <= b.right)
+        if (score > 0) precedes.get(a).push(b)
+        if (score < 0) precedes.get(b).push(a)
+        a.priority += score
+        b.priority -= score
+      }
+    }
+    const incoming = new Map(spans.map(span => [span, 0]))
+    for (const list of precedes.values()) for (const next of list) incoming.set(next, incoming.get(next) + 1)
+    const placed = []
+    let last = 0
+    const center = (parentY + spans[0].childY) / 2
+    const clearance = Math.max(0, (spans[0].childY - parentY - SIZE.height) / 2 - ROUTE_GAP)
+    while (spans.length) {
+      // 条件互相冲突时优先放置需要牺牲交叉最少的家庭，始终有确定的下一步。
+      spans.sort((a, b) => incoming.get(a) - incoming.get(b) || b.priority - a.priority || a.id.localeCompare(b.id))
+      const span = spans.shift()
+      for (const next of precedes.get(span)) incoming.set(next, incoming.get(next) - 1)
+      span.row = 0
+      for (const earlier of placed) {
+        if (span.right >= earlier.left && earlier.right >= span.left) span.row = Math.max(span.row, earlier.row + 1)
+      }
+      last = Math.max(last, span.row)
+      placed.push(span)
+    }
+    for (const span of placed) {
+      const offset = (span.row - last / 2) * (CHANNEL_GAP + 2)
+      rows.set(span.id, center + Math.max(-clearance, Math.min(clearance, offset)))
+    }
+  }
+  return rows
+}
+
 /** 绘制完整家庭关系；单子女错位也明确连接横向段，不产生悬空线。 */
 function drawFamilies(layout, model, positions) {
   const routing = prepareFamilyRouting(model, positions, layout.nodes)
-  const { channels } = routing
+  const { channels, rows } = routing
 
   /** 输出实际线段后立即登记占用，使后续家庭使用独立通道。 */
   function segment(id, start, end, details) {
@@ -631,14 +851,14 @@ function drawFamilies(layout, model, positions) {
     if (!family.partners.length && !family.children.size) continue
     const y = family.partners.length
       ? Math.max(...family.partners.map(id => positions.get(id).y))
-      : Math.min(...[...family.children.keys()].map(id => positions.get(id).y)) - LEVEL_GAP
+      : Math.min(...[...family.children.keys()].map(id => positions.get(id).y)) - model.spacing.level
     counts.set(y, (counts.get(y) || 0) + 1)
   }
   for (const family of model.families) {
     const partners = family.partners.map(id => ({ id, ...positions.get(id) })).sort((a, b) => a.x - b.x)
     const children = [...family.children].map(([id, raw]) => ({ id, raw, ...positions.get(id), portX: routing.top.get(family.id).get(id).x }))
     if (!partners.length && !children.length) continue
-    const parentY = partners.length ? Math.max(...partners.map(point => point.y)) : Math.min(...children.map(child => child.y)) - LEVEL_GAP
+    const parentY = partners.length ? Math.max(...partners.map(point => point.y)) : Math.min(...children.map(child => child.y)) - model.spacing.level
     const lane = laneByGeneration.get(parentY) || 0
     laneByGeneration.set(parentY, lane + 1)
     const members = partners.length ? partners : children
@@ -655,7 +875,11 @@ function drawFamilies(layout, model, positions) {
       stemY = y
     } else if (partners.length > 1) {
       // 跨代、多家庭或三位以上共同育儿成员使用卡片外的总线，避免支干穿过中间人物。
-      const desiredY = Math.min(...partners.map(point => point.y)) - SIZE.height / 2 - ROUTE_GAP - lane * Math.min(10, 60 / counts.get(parentY))
+      // 同层长跨线放在外圈，短跨线放在内圈，防止配偶上行线彼此切断。
+      const nearest = Math.min(...partners.map(point => point.y))
+      const span = (partners.at(-1).x - partners[0].x) / (SIZE.width + model.spacing.partner)
+      const offset = nearest === parentY ? Math.min(72, (span - 1) * 8) : lane * Math.min(10, 60 / counts.get(parentY))
+      const desiredY = nearest - SIZE.height / 2 - ROUTE_GAP - offset
       const desiredCenterX = centerX
       let minX = partners[0].x
       let maxX = partners[partners.length - 1].x
@@ -690,8 +914,11 @@ function drawFamilies(layout, model, positions) {
     const nearestChildTop = Math.min(...children.map(child => child.y - SIZE.height / 2))
     const alignedSingle = partners.length > 0 && children.length === 1 && Math.abs(children[0].portX - centerX) < 0.001 && nearestChildTop > stemY
     // 未知父母家庭仍保留同胞归属，只绘制子女总线，不生成虚构的父母卡片。
+    // 共享同一代际空白的独立家庭居中对齐，只有真正冲突的走线才另选水平轨道。
+    const lowerEdge = parentY + SIZE.height / 2
+    const midline = lowerEdge + Math.max(ROUTE_GAP, Math.min(model.spacing.level - SIZE.height, nearestChildTop - lowerEdge) / 2)
     const desiredBusY = !partners.length ? nearestChildTop - ROUTE_GAP - lane * Math.min(12, 64 / counts.get(parentY))
-      : alignedSingle ? nearestChildTop : parentY + SIZE.height / 2 + ROUTE_GAP + lane * Math.min(12, 64 / counts.get(parentY))
+      : alignedSingle ? nearestChildTop : rows.get(family.id) ?? midline
     let minX = Math.min(centerX, ...children.map(child => child.portX))
     let maxX = Math.max(centerX, ...children.map(child => child.portX))
     let busY
@@ -724,8 +951,9 @@ function drawFamilies(layout, model, positions) {
       segment('child:' + family.id + ':parent-exit', { x: centerX, y: parentExitY }, { x: trunkX, y: parentExitY }, { ...shared, segment: 'parent-exit' })
     }
     if (partners.length) segment('child:' + family.id + ':parent-stem', { x: trunkX, y: trunkX === centerX ? stemY : parentExitY }, { x: trunkX, y: busY }, { ...shared, segment: 'parent-stem' })
-    if (!alignedSingle || trunkX !== centerX) {
-      const xs = [trunkX, ...children.map(child => child.portX)]
+    if (!alignedSingle || trunkX !== centerX || childPlans[0].routeX !== trunkX) {
+      // 总线止于实际下行通道，绕行时不先画到卡片中心再折返，避免加粗和重复断口。
+      const xs = [trunkX, ...childPlans.map(plan => plan.routeX)]
       const kind = children.length > 1 ? 'sibling-bus' : 'child-connector'
       segment('child:' + family.id + ':' + kind, { x: Math.min(...xs), y: busY }, { x: Math.max(...xs), y: busY }, { ...shared, segment: kind })
     }
@@ -735,7 +963,6 @@ function drawFamilies(layout, model, positions) {
       if (childX === child.portX) {
         segment('child:' + family.id + ':' + child.id + ':child-stem', { x: child.portX, y: busY }, { x: child.portX, y: top }, details)
       } else {
-        segment('child:' + family.id + ':' + child.id + ':route', { x: child.portX, y: busY }, { x: childX, y: busY }, { ...details, segment: 'child-route' })
         segment('child:' + family.id + ':' + child.id + ':long-stem', { x: childX, y: busY }, { x: childX, y: childLaneY }, details)
         segment('child:' + family.id + ':' + child.id + ':entry', { x: childX, y: childLaneY }, { x: child.portX, y: childLaneY }, { ...details, segment: 'child-entry' })
         segment('child:' + family.id + ':' + child.id + ':child-stem', { x: child.portX, y: childLaneY }, { x: child.portX, y: top }, details)
@@ -746,13 +973,14 @@ function drawFamilies(layout, model, positions) {
 
 // --- 人物和旁支导航样式 --- //
 
-/** 生成只含姓名的浅色人物卡片，完整资料留在详情侧栏。 */
+/** 姓名牌以墨绿标出浏览中心，男女与未知性别使用不同的边饰。 */
 function personNode(person, position, isCenter) {
+  const stroke = { M: '#89aba4', F: '#cc9b86' }[person.gender] || THEME.stroke
   return {
-    id: person.id, ...position, type: 'rect', nodeType: 'person', raw: person, label: person.name, isCenter,
+    id: person.id, ...position, type: 'family-card', nodeType: 'person', raw: person, label: person.name, isCenter,
     size: [SIZE.width, SIZE.height],
-    style: { radius: 8, fill: THEME.fill, stroke: isCenter ? '#2d6a54' : THEME.stroke, lineWidth: isCenter ? 2 : 1.4 },
-    labelCfg: { style: { fill: THEME.text, fontSize: 15, fontWeight: 600 } }
+    style: { radius: 8, fill: isCenter ? THEME.center : THEME.fill, stroke: isCenter ? THEME.center : stroke, lineWidth: isCenter ? 2 : 1.3 },
+    labelCfg: { style: { fill: isCenter ? '#fffef8' : THEME.text, fontSize: 18, fontWeight: 600 } }
   }
 }
 
@@ -762,19 +990,29 @@ function appendCapsules(layout, complete, visible) {
   const hidden = [...complete.people.values()].filter(person => !visible.people.has(person.id)).sort(comparePeople)
   if (hidden.length) capsules.push({ id: 'capsule:hidden:' + complete.mode, type: 'branchCapsule', title: '已折叠旁支 · ' + hidden.length + ' 人', person_count: hidden.length, target_view: 'overview', preview_names: hidden.slice(0, 3).map(person => person.name) })
   if (!capsules.length) return
-  const bounds = layoutBounds(layout.nodes)
-  const width = 252
-  const gap = 20
-  const columns = Math.max(1, Math.min(3, Math.floor(Math.max(bounds.width, width) / (width + gap))))
-  const totalWidth = columns * width + (columns - 1) * gap
-  const left = (bounds.minX + bounds.maxX - totalWidth) / 2
-  capsules.sort((a, b) => a.id.localeCompare(b.id))
-  capsules.forEach((capsule, index) => {
-    layout.nodes.push({
-      id: capsule.id, x: left + width / 2 + (index % columns) * (width + gap), y: bounds.maxY + 78 + Math.floor(index / columns) * 64,
-      type: 'rect', nodeType: 'branchCapsule', raw: capsule, label: capsule.title, size: [width, 44],
-      style: { radius: 20, fill: THEME.capsule, stroke: '#cbd6cd', lineWidth: 1.2, lineDash: [4, 3] },
-      labelCfg: { style: { fill: '#405e4f', fontSize: 12, fontWeight: 500 } }
-    })
+  const entries = capsules.sort((a, b) => a.id.localeCompare(b.id)).map(capsule => ({
+    id: capsule.id, type: 'family-card', nodeType: 'branchCapsule', raw: capsule, label: capsule.title,
+    ownerName: complete.people.get(capsule.owner_person_id)?.name, size: [212, 40],
+    style: { radius: 20, fill: THEME.capsule, stroke: '#b7c9bd', lineWidth: 1.2 },
+    labelCfg: { style: { fill: '#325e54', fontSize: 13, fontWeight: 500 } }
+  }))
+  layout.nodes.push(...positionBranchEntries(layout.nodes, entries))
+}
+
+/** 旁支入口始终在图下方按行居中，两种方向都不拉伸文字或占用下一代的位置。 */
+export function positionBranchEntries(nodes, entries) {
+  if (!entries.length) return []
+  const bounds = layoutBounds(nodes)
+  const [width, height] = entries[0].size
+  const step = width + 16
+  const columns = width < 200 ? 2 : Math.max(2, Math.min(4, Math.round(bounds.width / step)))
+  const center = (bounds.minX + bounds.maxX) / 2
+  return entries.map((entry, index) => {
+    const row = Math.floor(index / columns)
+    const count = Math.min(columns, entries.length - row * columns)
+    return {
+      ...entry, x: center + (index % columns - (count - 1) / 2) * step,
+      y: bounds.maxY + 66 + row * (height + 12)
+    }
   })
 }

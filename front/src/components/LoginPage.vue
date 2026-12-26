@@ -2,12 +2,10 @@
   <div class="login-container">
     <div class="auth-layout">
       <aside class="auth-intro">
-        <div class="brand-mark" aria-hidden="true">谱</div>
-        <span class="eyebrow">FAMILY ARCHIVE</span>
+        <div class="brand-mark"><img src="../assets/family-seal.svg" alt="" width="43" height="43" />家族谱系</div>
         <h1>家有来处<br />谱有传承</h1>
-        <p>从一个名字开始，连接家人的故事。<br />清晰梳理世代、家庭与亲缘关系。</p>
-        <div class="intro-rule"></div>
-        <small>族谱查询系统 · 家族档案</small>
+        <p>查阅家族谱系，追溯世代亲缘。<br />为每位家人留下照片与生平。</p>
+
       </aside>
 
       <section class="login-box">
@@ -53,7 +51,7 @@
           <button class="login-btn" type="submit" :disabled="isSubmittingAuth">{{ isSubmittingAuth ? '正在提交...' : '提交注册申请' }}</button>
           <p class="switch-mode">已有账号？ <button class="link-btn" type="button" @click="switchAuthMode(false)">返回登录</button></p>
         </form>
-        <footer class="auth-footer">每一份记录，都是家族记忆的一部分。</footer>
+        <footer class="auth-footer">仅限已获授权的家族成员查阅</footer>
       </section>
     </div>
   </div>
@@ -76,16 +74,14 @@ function switchAuthMode(registerMode) {
 </script>
 
 <style scoped>
-.login-container { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 40px 24px; background: radial-gradient(ellipse at 15% 20%, #e9eee5, transparent 55%), var(--paper); }
+.login-container { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 40px 24px; background: linear-gradient(180deg, #fcfaf5 0%, #fcfaf5 47%, #fcfaf53b 100%), url('../assets/river-hills.webp') center bottom / max(100%, 1250px) auto no-repeat, var(--paper); }
 .auth-layout { width: min(920px, 100%); display: grid; grid-template-columns: 1fr 420px; align-items: center; gap: 76px; }
 .auth-intro { padding: 32px 0; }
-.brand-mark { width: 52px; height: 52px; margin-bottom: 40px; display: grid; place-items: center; color: var(--green); border: 1px solid var(--green); border-radius: 14px; font: 27px 'SimSun', serif; }
+.brand-mark { display: flex; align-items: center; gap: 14px; font: 700 25px var(--serif); letter-spacing: .12em; margin-bottom: 54px; }
 .eyebrow { color: var(--copper); font-size: 11px; font-weight: 700; letter-spacing: .16em; }
-h1 { margin: 16px 0 22px; font-family: 'Noto Serif SC', 'Songti SC', 'SimSun', serif; font-size: clamp(36px, 4vw, 50px); font-weight: 600; line-height: 1.55; letter-spacing: .08em; }
+h1 { margin: 16px 0 22px; font-family: var(--serif); font-size: clamp(36px, 4vw, 50px); font-weight: 600; line-height: 1.55; letter-spacing: .08em; }
 .auth-intro p { color: var(--muted); font-size: 14px; line-height: 2; }
-.intro-rule { width: 48px; margin: 32px 0 20px; border-top: 2px solid var(--copper); }
-.auth-intro small { color: var(--muted); font-size: 11px; letter-spacing: .08em; }
-.login-box { min-width: 0; padding: 36px; border: 1px solid var(--line); border-radius: 20px; background: var(--panel); box-shadow: 0 20px 70px rgba(32, 59, 50, .06); }
+.login-box { animation: enter .28s ease-out; min-width: 0; padding: 36px; border: 1px solid var(--line); border-radius: 20px; background: var(--panel); box-shadow: 0 20px 70px rgba(32, 59, 50, .06); }
 .login-header { margin-bottom: 28px; }
 h2 { margin: 9px 0 10px; font-size: 26px; font-weight: 650; }
 .login-header p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
@@ -104,15 +100,16 @@ input::placeholder { color: #a0aaa2; }
 .link-btn { padding: 3px 0; border: 0; color: var(--green); background: transparent; font-size: 12px; font-weight: 600; }
 .auth-error { padding: 12px 14px; border-radius: 8px; color: var(--danger); background: #fbefed; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .auth-notice { padding: 12px 14px; border-radius: 8px; color: var(--green); background: var(--green-soft); font-size: 13px; line-height: 1.6; }
-.auth-footer { margin-top: 28px; padding-top: 20px; border-top: 1px solid #edf0e9; color: #8b968d; text-align: center; font-size: 11px; }
+.auth-footer { margin-top: 28px; padding-top: 20px; border-top: 1px solid #edf0e9; color: var(--muted); text-align: center; font-size: 12px; }
+@keyframes enter { from { opacity: 0; transform: translateY(8px); } }
 @media (max-width: 800px) {
   .login-container { padding: 28px 20px; }
   .auth-layout { max-width: 440px; grid-template-columns: minmax(0, 1fr); gap: 22px; }
   .auth-intro { padding: 0 4px; }
-  .brand-mark { width: 38px; height: 38px; margin: 0 0 12px; border-radius: 10px; font-size: 22px; }
-  .auth-intro h1 { margin: 5px 0 0; font-size: 24px; line-height: 1.5; }
-  .auth-intro h1 br { display: none; }
-  .auth-intro p, .intro-rule, .auth-intro small, .auth-intro .eyebrow { display: none; }
+  .brand-mark { justify-content: center; margin-bottom: 8px; font-size: 22px; }
+  .auth-intro h1, .auth-intro p { display: none; }
+  .login-container { background-position: bottom left; }
+  .login-box { box-shadow: var(--sheet-shadow); }
   .login-box { padding: 28px; }
 }
 @media (max-width: 400px) { .login-container { padding: 20px 14px; } .login-box { padding: 24px 22px; } }

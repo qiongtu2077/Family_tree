@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiClient } from '../api/http'
-import { deleteManagementFamily, deleteManagementRelationship, getManagementFamilies, getManagementPeople, getManagementRelationships, managementErrorMessage, updateManagementFamily } from '../api/management'
+import { deleteManagementFamily, deleteManagementRelationship, getManagementFamilies, getManagementPeople, getManagementRelationships, importArchive, previewArchive, managementErrorMessage, updateManagementFamily } from '../api/management'
 
-vi.mock('../api/http', () => ({ apiClient: { get: vi.fn(), patch: vi.fn(), delete: vi.fn() }, unwrap: response => response.data }))
+vi.mock('../api/http', () => ({ apiClient: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() }, unwrap: response => response.data }))
 
 beforeEach(() => vi.clearAllMocks())
 
@@ -58,5 +58,24 @@ describe('资料维护真实API契约', () => {
     expect(managementErrorMessage({ response: { data: { detail: '家庭单元不存在' } } })).toBe('家庭单元不存在')
     expect(managementErrorMessage({ response: { data: { detail: [{ loc: ['body', 'certainty'], msg: 'Input should be less than or equal to 1' }] } } })).toBe('body.certainty: Input should be less than or equal to 1')
     expect(managementErrorMessage(new Error('Network Error'))).toBe('Network Error')
+  })
+})
+
+describe('预览与导入分离', () => {
+  it('预览只发送文件，确认才包含同一文件和预览版本', async () => {
+    const file = new File(['人物编号,姓名\nA1,林月'], 'family.csv', { type: 'text/csv' })
+    apiClient.post.mockResolvedValueOnce({ data: { revision: 'preview-id' } })
+    const result = await previewArchive(file)
+    const [previewUrl, previewBody] = apiClient.post.mock.calls[0]
+    expect(previewUrl).toBe('/admin/archive/preview')
+    expect(previewBody.get('file')).toBe(file)
+    expect(previewBody.has('revision')).toBe(false)
+    apiClient.post.mockResolvedValueOnce({ data: { first_person_id: 'A1' } })
+    const saved = await importArchive(file, result.revision)
+    const [commitUrl, commitBody] = apiClient.post.mock.calls[1]
+    expect(commitUrl).toBe('/admin/archive/import')
+    expect(commitBody.get('file')).toBe(file)
+    expect(commitBody.get('revision')).toBe('preview-id')
+    expect(saved.first_person_id).toBe('A1')
   })
 })

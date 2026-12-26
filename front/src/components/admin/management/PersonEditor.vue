@@ -2,11 +2,12 @@
   <form class="person-editor" @submit.prevent="save">
     <div class="editor-heading">
       <div><p class="eyebrow">人物档案</p><h3>{{ person ? `编辑 · ${person.name}` : '添加一位家人' }}</h3></div>
+      <button v-if="person" type="button" class="secondary" :disabled="saving" @click="$emit('view', person.id)">查看家谱</button>
       <span v-if="person" class="record-status">{{ person.is_alive ? '在世' : '已故' }}</span>
     </div>
     <p v-if="error" class="error-message" role="alert">{{ error }}</p>
     <div class="field-grid">
-      <label class="wide">姓名 <span>*</span><input v-model="form.name" required maxlength="100" autocomplete="name" placeholder="请输入真实姓名" /></label>
+      <label class="wide"><span class="name-label">姓名 <b>*</b></span><input v-model="form.name" required maxlength="100" autocomplete="name" placeholder="请输入真实姓名" /></label>
       <label>性别<select v-model="form.gender"><option value="U">未录</option><option value="M">男</option><option value="F">女</option></select></label>
       <label>生命状态<select v-model="form.is_alive"><option :value="true">在世</option><option :value="false">已故</option></select></label>
       <label>出生日期<input v-model="form.birth_date" type="date" :max="form.death_date || undefined" /></label>
@@ -32,7 +33,7 @@ import { createPerson, updatePerson } from '../../../api/persons'
 import { managementErrorMessage } from '../../../api/management'
 
 const props = defineProps({ person: { type: Object, default: null } })
-const emit = defineEmits(['saved', 'busy'])
+const emit = defineEmits(['saved', 'busy', 'view'])
 const form = reactive({})
 const saving = ref(false)
 const error = ref('')
@@ -84,7 +85,9 @@ h3 { margin: 0; font-size: 23px; font-weight: 600; }
 .record-status { padding: 5px 10px; border-radius: 5px; font-size: 11px; color: #446250; background: #eff4ed; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 17px; }
 label { display: flex; flex-direction: column; gap: 8px; color: #476050; font-size: 13px; }
-label > span { color: #985a43; }
+.editor-heading > div { min-width: 0; overflow-wrap: anywhere; }
+.editor-heading button, .record-status { flex-shrink: 0; white-space: nowrap; }
+.name-label b { color: #985a43; }
 .wide { grid-column: 1 / -1; }
 input, select, textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 11px 12px; border: 1px solid #d6ded7; border-radius: 9px; color: #203b32; background: #fff; font: inherit; font-size: 14px; }
 textarea { resize: vertical; line-height: 1.7; }

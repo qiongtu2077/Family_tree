@@ -17,6 +17,10 @@ pydantic-settings==2.1.0
 # 中文姓名全拼与首拼检索
 pypinyin==0.55.0
 
+# 族谱 Excel 模板、导出和受限 XML 读取
+openpyxl==3.1.5
+defusedxml==0.7.1
+
 # 测试
 pytest==8.3.4
 httpx==0.27.2

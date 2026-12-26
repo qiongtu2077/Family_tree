@@ -32,10 +32,10 @@ export async function getMainlineGraph(personId, ancestorDepth = 3, descendantDe
 /**
  * 获取姻亲谱系图。
  */
-export async function getInlawGraph(personId, spouseId, depth = 3) {
+export async function getInlawGraph(personId, spouseId, depth = 3, familyUnitId = null) {
   return unwrap(
     await apiClient.get(`/graph/inlaw/${personId}/${spouseId}`, {
-      params: { depth }
+      params: { depth, family_unit_id: familyUnitId || undefined }
     })
   )
 }

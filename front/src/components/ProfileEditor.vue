@@ -1,7 +1,7 @@
 <template>
-  <div v-if="open" class="profile-backdrop" @click.self="$emit('close')" @keydown.esc.prevent="$emit('close')">
+  <div v-if="open" class="profile-backdrop" @click.self="closePanel" @keydown.esc.prevent="closePanel">
     <section class="profile-panel" role="dialog" aria-modal="true" :aria-label="profileTitle">
-      <header><div><span class="eyebrow">个人档案</span><h2>{{ profileTitle }}</h2><p>补充生活记录与家族记忆。</p></div><button class="close-btn" @click="$emit('close')">关闭 ×</button></header>
+      <header><div><span class="eyebrow">个人档案</span><h2>{{ profileTitle }}</h2><p>补充生活记录与家族记忆。</p></div><button class="close-btn" :disabled="busy" @click="closePanel">关闭 ×</button></header>
       <p v-if="!targetPersonId" class="empty-state">当前账号尚未关联族谱人物，请联系管理员核对真实姓名及人物记录。</p>
       <p v-else-if="loading" class="empty-state">正在读取个人资料...</p>
       <p v-if="errorMessage" class="error" role="alert">{{ errorMessage }}</p><p v-if="notice" class="notice" role="status">{{ notice }}</p>
@@ -11,9 +11,9 @@
         <label>个人名言<textarea v-model="form.motto" :disabled="busy || !detail.can_edit" rows="2" placeholder="留下一句想与家人分享的话" /></label>
         <label>成就与经历<textarea v-model="form.achievements" :disabled="busy || !detail.can_edit" rows="3" placeholder="记录重要经历" /></label>
         <label>生平简介<textarea v-model="form.biography" :disabled="busy || !detail.can_edit" rows="4" placeholder="记录您的故事" /></label>
-        <div class="photo-heading"><h3>家庭照片</h3><label class="upload-label">添加照片<input type="file" accept=".jpg,.jpeg,.png,.gif,.webp" :disabled="busy || !detail.can_edit" @change="uploadImage($event, 'photo')" /></label></div>
+        <div class="photo-heading"><h3>家庭照片</h3><label class="upload-label">添加照片（可多选）<input type="file" multiple accept=".jpg,.jpeg,.png,.gif,.webp" :disabled="busy || !detail.can_edit" @change="uploadImage($event, 'photo')" /></label></div>
         <div v-if="detail.photos.length" class="photo-grid"><a v-for="photo in detail.photos" :key="photo" :href="photo" target="_blank" rel="noreferrer"><img :src="photo" :alt="`${detail.name}的家庭照片`" /></a></div><p v-else class="photo-empty">暂未上传照片。</p>
-        <footer><button type="button" @click="$emit('close')">取消</button><button type="submit" class="primary" :disabled="busy || !detail.can_edit">{{ busy ? '正在保存...' : '保存资料' }}</button></footer>
+        <footer><button type="button" :disabled="busy" @click="closePanel">取消</button><button type="submit" class="primary" :disabled="busy || !detail.can_edit">{{ busy ? '正在保存...' : '保存资料' }}</button></footer>
       </form>
     </section>
   </div>
@@ -34,6 +34,15 @@ const busy = ref(false)
 const notice = ref('')
 const errorMessage = ref('')
 let loadSequence = 0
+
+// --- 档案读取与保存 --- //
+
+/** 保存或上传进行中保持当前人物不变，关闭后丢弃旧加载结果。 */
+function closePanel() {
+  if (busy.value) return
+  loadSequence += 1
+  emit('close')
+}
 
 /** 加载已有详情 DTO 的五项可编辑字段及照片列表。 */
 async function loadProfile() {
@@ -67,21 +76,39 @@ async function saveProfile() {
   finally { busy.value = false }
 }
 
-/** 上传选中的头像或照片，刷新媒体列表时保留尚未保存的文本。 */
+// --- 头像和照片 --- //
+
+/** 按选择顺序上传，避免同一人物的并发照片追加相互覆盖，保留未保存文本。 */
 async function uploadImage(event, kind) {
-  const file = event.target.files[0]
-  if (!file) return
+  const files = [...event.target.files]
+  if (!files.length || busy.value) return
+  const target = targetPersonId.value
+  let completed = 0
   busy.value = true
   errorMessage.value = ''
   notice.value = ''
   try {
-    if (kind === 'avatar') await uploadAvatar(targetPersonId.value, file)
-    else await uploadPhoto(targetPersonId.value, file)
-    detail.value = await getPersonDetail(targetPersonId.value)
-    notice.value = kind === 'avatar' ? '头像已更新。' : '照片已添加。'
-    emit('changed')
-  } catch (error) { errorMessage.value = error.response?.data?.detail || '上传失败，请检查图片格式后重试。' }
-  finally { busy.value = false; event.target.value = '' }
+    for (const file of files) {
+      notice.value = '正在上传 ' + (completed + 1) + ' / ' + files.length
+      if (kind === 'avatar') {
+        const result = await uploadAvatar(target, file)
+        detail.value.avatar = result.avatar_url
+      } else {
+        const result = await uploadPhoto(target, file)
+        detail.value.photos.push(result.photo_url)
+      }
+      completed += 1
+    }
+    notice.value = kind === 'avatar' ? '头像已更新。' : '已添加 ' + completed + ' 张照片。'
+  } catch (error) {
+    const reason = error.response?.data?.detail || '请检查图片格式或网络后重试'
+    errorMessage.value = files[completed].name + ' 上传失败，' + reason
+    notice.value = completed ? '已保留前 ' + completed + ' 张照片，请从失败的文件继续上传。' : ''
+  } finally {
+    if (completed) emit('changed')
+    busy.value = false
+    event.target.value = ''
+  }
 }
 watch(() => [props.open, targetPersonId.value], ([open]) => { if (open) loadProfile() }, { immediate: true })
 </script>

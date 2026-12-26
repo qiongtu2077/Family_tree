@@ -74,6 +74,46 @@ def serialize_person(person: dict[str, Any], parent_links: list[dict[str, Any]])
 # --- 有界亲缘遍历 --- #
 
 
+def get_close_relatives(db: Session, person_id: str, parents: list[dict]) -> list[dict]:
+    """按直接事实读取父母、配偶、兄弟姐妹和子女，不受当前图谱折叠范围限制。"""
+    links = [(link["parent_id"], "parent", link["relation_kind"], link["side"], link.get("certainty", 1))
+             for link in parents]
+    for spouse in db.scalars(select(Spouse).where(or_(
+        Spouse.person_a_id == person_id, Spouse.person_b_id == person_id,
+    ))):
+        other = spouse.person_b_id if spouse.person_a_id == person_id else spouse.person_a_id
+        links.append((other, "spouse", None, None, 1))
+
+    # 仅使用共同且已确认的生父母记录推导兄弟姐妹，不把收养或继亲误当生育事实。
+    biological = {link["parent_id"] for link in parents
+                  if link["relation_kind"] == "biological" and link.get("certainty", 1) == 1}
+    siblings = set()
+    for relation in db.scalars(select(ParentChild).where(ParentChild.parent_id.in_(biological | {person_id}))):
+        certainty = relation.properties.get("certainty", 1)
+        if relation.parent_id == person_id:
+            links.append((relation.child_id, "child", relation.relation_kind, None, certainty))
+        elif relation.relation_kind == "biological" and certainty == 1 and relation.child_id != person_id:
+            siblings.add(relation.child_id)
+    links.extend((sibling, "sibling", "biological", None, 1) for sibling in siblings)
+    if not links:
+        return []
+    people = {person.person_id: person for person in db.scalars(
+        select(GenealogyPerson).where(GenealogyPerson.person_id.in_({link[0] for link in links}))
+    )}
+    result = []
+    for target, relation, kind, side, certainty in links:
+        member = people[target]
+        result.append({
+            "id": target, "name": member.name, "gender": member.gender,
+            "birth_date": member.properties.get("birthDate"), "relation": relation,
+            "relation_kind": kind, "side": side, "certainty": certainty,
+        })
+    order = {"parent": 0, "spouse": 1, "sibling": 2, "child": 3}
+    return sorted(result, key=lambda row: (
+        order[row["relation"]], row["birth_date"] or "9999", row["id"], row["relation_kind"] or "",
+    ))
+
+
 def _lineal_person_ids(db: Session, person_id: str, generations: int, *, ancestors: bool) -> set[str]:
     """逐代查询必要亲子邻接，避免每次查询都在内存构建全库图。"""
     source = ParentChild.child_id if ancestors else ParentChild.parent_id

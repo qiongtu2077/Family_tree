@@ -51,7 +51,7 @@ describe('useGraphLayout', () => {
     expect(child.y).toBeGreaterThan(parent.y)
     expect(childEdge.segment).toBe('parent-stem')
     expect(childEdge.type).toBe('line')
-    expect(childEdge.style.stroke).toBe('#8b9e94')
+    expect(childEdge.style.stroke).toBe('#79968d')
     expect(childEdge.style.endArrow).toBe(false)
   })
 

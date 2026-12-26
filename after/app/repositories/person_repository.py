@@ -1,6 +1,7 @@
 """通过 SQLAlchemy 管理 PostgreSQL 人物、家庭单元和基础亲缘关系。"""
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date, datetime, timezone
 from itertools import combinations
 from typing import Any
@@ -112,16 +113,20 @@ class PersonRepository:
 
     def create_person(self, payload: dict[str, Any]) -> dict[str, Any]:
         """创建人物，并保留已指定的迁移或演示人物 ID。"""
-        properties = _clean_properties(payload)
-        person = GenealogyPerson(
-            person_id=str(properties.pop("personId", uuid4())),
-            name=properties.pop("name"),
-            gender=properties.pop("gender", "U"),
-            properties=properties,
-        )
-        self.session.add(person)
+        return self.insert_people([payload])[0].to_dict()
+
+    def insert_people(self, records: list[dict]) -> list[GenealogyPerson]:
+        """共用人物字段规范化，一次刷新本批新增的所有人物。"""
+        people = []
+        for record in records:
+            properties = _clean_properties(record)
+            people.append(GenealogyPerson(
+                person_id=str(properties.pop("personId", None) or uuid4()),
+                name=properties.pop("name"), gender=properties.pop("gender", "U"), properties=properties,
+            ))
+        self.session.add_all(people)
         self.session.flush()
-        return person.to_dict()
+        return people
 
     def update_person(self, person_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         """更新人物资料，同时保持其稳定 ID 不变。"""
@@ -165,15 +170,20 @@ class PersonRepository:
 
     def create_family_unit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """创建家庭单元并保留原有家庭属性。"""
-        properties = _clean_properties(payload)
-        unit = FamilyUnit(
-            family_unit_id=str(properties.pop("familyUnitId", uuid4())),
-            family_type=properties.pop("type", "marriage"),
-            properties=properties,
-        )
-        self.session.add(unit)
+        return self.insert_families([payload])[0].to_dict()
+
+    def insert_families(self, records: list[dict]) -> list[FamilyUnit]:
+        """共用家庭字段规范化，按文件提供的稳定编号批量建立家庭。"""
+        units = []
+        for record in records:
+            properties = _clean_properties(record)
+            units.append(FamilyUnit(
+                family_unit_id=str(properties.pop("familyUnitId", None) or uuid4()),
+                family_type=properties.pop("type", "marriage"), properties=properties,
+            ))
+        self.session.add_all(units)
         self.session.flush()
-        return unit.to_dict()
+        return units
 
     def create_or_update_family_unit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """按稳定 familyUnitId 新增或更新家庭单元。"""
@@ -187,8 +197,21 @@ class PersonRepository:
         unit.properties = {**unit.properties, **properties}
         unit.updated_at = datetime.now(timezone.utc)
         self.session.flush()
-        self._sync_family_relationships(unit.family_unit_id)
+        self._sync_family_relationships([unit.family_unit_id])
         return unit.to_dict()
+
+    def insert_family_members(self, groups: dict[str, tuple[dict[str, int], dict[str, dict]]]) -> None:
+        """批量新增已校验的家庭成员，按批次派生亲子和伴侣事实。"""
+        if not groups:
+            return
+        for unit_id, (parents, children) in groups.items():
+            for member_id, order in parents.items():
+                self.session.add(FamilyPartner(family_unit_id=unit_id, person_id=member_id,
+                                               properties={"displayOrder": order}))
+            for child_id, attributes in children.items():
+                self.session.add(FamilyChild(family_unit_id=unit_id, child_id=child_id, properties=attributes))
+        self.session.flush()
+        self._sync_family_relationships(list(groups))
 
     def add_partner_to_family_unit(
         self,
@@ -206,7 +229,7 @@ class PersonRepository:
             self.session.add(relation)
         relation.properties = {**relation.properties, **_clean_properties(properties)}
         self.session.flush()
-        self._sync_family_relationships(family_unit_id)
+        self._sync_family_relationships([family_unit_id])
         return True
 
     def add_child_to_family_unit(
@@ -225,7 +248,7 @@ class PersonRepository:
             self.session.add(relation)
         relation.properties = {**relation.properties, **_clean_properties(properties)}
         self.session.flush()
-        self._sync_family_relationships(family_unit_id)
+        self._sync_family_relationships([family_unit_id])
         return True
 
     # --- 直接亲子与配偶关系 --- #
@@ -272,30 +295,57 @@ class PersonRepository:
         self.session.flush()
         return True
 
-    def _sync_family_relationships(self, family_unit_id: str) -> None:
-        """在同一事务中派生家庭亲子和婚姻关系，支持先录子女后录父母。"""
-        unit = self.session.get(FamilyUnit, family_unit_id)
-        partners = list(self.session.scalars(select(GenealogyPerson).join(
-            FamilyPartner, FamilyPartner.person_id == GenealogyPerson.person_id,
-        ).where(FamilyPartner.family_unit_id == family_unit_id).order_by(GenealogyPerson.person_id)))
-        children = list(self.session.scalars(select(FamilyChild).where(
-            FamilyChild.family_unit_id == family_unit_id,
-        )))
-        # 家庭成员身份不等于婚姻：单亲、未知和收养家庭不能据此推断配偶。
-        if unit.family_type in {"marriage", "partner"}:
-            spouse_properties = {key: unit.properties[key] for key in (
-                "startDate", "endDate", "displayOrder",
-            ) if key in unit.properties}
-            for left, right in combinations(partners, 2):
-                self.add_spouse_relation(left.person_id, right.person_id, spouse_properties, source_family_id=family_unit_id)
-        for child in children:
-            for parent in partners:
-                # 关系类型沿用该子女成员记录，生育与收养以不同主键分别保存。
-                self.add_parent_child_relation(parent.person_id, child.child_id, {
-                    "side": {"M": "father", "F": "mother"}.get(parent.gender, "parent"),
-                    "relationKind": child.properties.get("relationKind", "biological"),
-                    "certainty": child.properties.get("certainty", 1.0),
-                }, source_family_id=family_unit_id)
+    def _sync_family_relationships(self, family_ids: list[str]) -> None:
+        """一次读取受影响家庭、家长和子女，逐家庭派生事实，同一事务内批量保存。"""
+        units = self.session.scalars(select(FamilyUnit).where(
+            FamilyUnit.family_unit_id.in_(family_ids)
+        ).order_by(FamilyUnit.family_unit_id)).all()
+        partners, children = defaultdict(list), defaultdict(list)
+        for family_id, person in self.session.execute(
+            select(FamilyPartner.family_unit_id, GenealogyPerson)
+            .join(GenealogyPerson, FamilyPartner.person_id == GenealogyPerson.person_id)
+            .where(FamilyPartner.family_unit_id.in_(family_ids)).order_by(GenealogyPerson.person_id)
+        ):
+            partners[family_id].append(person)
+        for child in self.session.scalars(select(FamilyChild).where(FamilyChild.family_unit_id.in_(family_ids))):
+            children[child.family_unit_id].append(child)
+
+        # 不逐条读取外键；参与者已由成员表及外键约束确认。保留历史独立事实及其他家庭来源。
+        parent_ids = {person.person_id for members in partners.values() for person in members}
+        child_ids = {row.child_id for members in children.values() for row in members}
+        parent_links = {(row.parent_id, row.child_id, row.relation_kind): row for row in self.session.scalars(
+            select(ParentChild).where(ParentChild.parent_id.in_(parent_ids), ParentChild.child_id.in_(child_ids))
+        )}
+        spouse_links = {(row.person_a_id, row.person_b_id): row for row in self.session.scalars(
+            select(Spouse).where(Spouse.person_a_id.in_(parent_ids), Spouse.person_b_id.in_(parent_ids))
+        )}
+        for unit in units:
+            unit_id = unit.family_unit_id
+            members = partners[unit_id]
+            if unit.family_type in {"marriage", "partner"}:
+                properties = {key: unit.properties[key] for key in ("startDate", "endDate", "displayOrder")
+                              if key in unit.properties}
+                for left, right in combinations(members, 2):
+                    key = tuple(sorted((left.person_id, right.person_id)))
+                    if key not in spouse_links:
+                        spouse_links[key] = Spouse(person_a_id=key[0], person_b_id=key[1])
+                        self.session.add(spouse_links[key])
+                    spouse = spouse_links[key]
+                    spouse.properties = _relation_properties(spouse.properties, properties, unit_id)
+            for child in children[unit_id]:
+                kind = child.properties.get("relationKind", "biological")
+                for parent in members:
+                    key = (parent.person_id, child.child_id, kind)
+                    if key not in parent_links:
+                        parent_links[key] = ParentChild(parent_id=parent.person_id, child_id=child.child_id,
+                                                       relation_kind=kind)
+                        self.session.add(parent_links[key])
+                    link = parent_links[key]
+                    link.properties = _relation_properties(link.properties, {
+                        "side": {"M": "father", "F": "mother"}.get(parent.gender, "parent"),
+                        "certainty": child.properties.get("certainty", 1.0),
+                    }, unit_id)
+        self.session.flush()
 
 
 # --- 属性规范化 --- #

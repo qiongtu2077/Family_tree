@@ -82,13 +82,13 @@ class GraphRepository:
         person_id: str,
         spouse_id: str,
         depth: int,
+        family_unit_id: str | None = None,
     ) -> dict[str, Any] | None:
         """读取配偶原生家族谱系图。"""
-        if not self._are_spouses_or_partners(person_id, spouse_id):
+        if not self._are_spouses_or_partners(person_id, spouse_id, family_unit_id):
             return None
 
-        raw_graph = self._get_inlaw_projection(person_id, spouse_id, _safe_depth(depth))
-        return raw_graph
+        return self._get_inlaw_projection(person_id, spouse_id, _safe_depth(depth), family_unit_id)
 
 
     def get_bridge_graph(
@@ -289,10 +289,13 @@ class GraphRepository:
         lineage_family_ids = _unique_ids([
             *self._get_parent_family_unit_ids_for_people(visible_seed_ids),
             *self._get_child_family_unit_ids_for_people(blood_ids),
+            # 无子女的婚姻也是中心人物的直接关系。
+            *(unit["familyUnitId"] for unit in self._get_family_units_for_people([person_id])
+              if unit["type"] in {"marriage", "partner"}),
         ])
         partner_ids = _unique_ids([
-            dict(person).get("personId")
-            for person in self._get_partners_for_family_units(lineage_family_ids)
+            *(person["personId"] for person in self._get_partners_for_family_units(lineage_family_ids)),
+            *self._direct_spouse_ids(person_id),
         ])
         person_ids = _unique_ids([*visible_seed_ids, *partner_ids])
         branch_capsules = [
@@ -340,6 +343,7 @@ class GraphRepository:
         person_id: str,
         spouse_id: str,
         depth: int,
+        family_unit_id: str | None,
     ) -> dict[str, Any] | None:
         """读取配偶原生家庭的姻亲投影。"""
         spouse = self._get_person_node(spouse_id)
@@ -347,7 +351,7 @@ class GraphRepository:
         if not spouse or not center:
             return None
 
-        common_family_ids = self._get_common_family_unit_ids(person_id, spouse_id)
+        common_family_ids = [family_unit_id] if family_unit_id else self._get_common_family_unit_ids(person_id, spouse_id)
         common_family_id = common_family_ids[0] if common_family_ids else None
         ancestor_ids = self._get_direct_ancestor_person_ids(spouse_id, depth)
         sibling_ids = self._get_sibling_person_ids(spouse_id)
@@ -413,16 +417,17 @@ class GraphRepository:
         """读取联姻桥接的双侧近亲投影。"""
         common_family_ids = [str(family_unit_id)] if family_unit_id else self._get_common_family_unit_ids(person_id, spouse_id)
         common_family_ids = _unique_ids(common_family_ids)
-        if len(common_family_ids) != 1:
+        if len(common_family_ids) > 1:
             return None
 
-        bridge_family_id = common_family_ids[0]
+        # 已通过明确的配偶事实校验时，即使未建立家庭单元也可展示双方原生家庭。
+        bridge_family_id = common_family_ids[0] if common_family_ids else None
         side_family_ids = _unique_ids([
             *self._get_parent_family_unit_ids(person_id),
             *self._get_parent_family_unit_ids(spouse_id),
         ])
-        family_unit_ids = _unique_ids([bridge_family_id, *side_family_ids])
-        child_ids = self._get_child_person_ids_for_family_units([bridge_family_id])
+        family_unit_ids = _unique_ids([*common_family_ids, *side_family_ids])
+        child_ids = self._get_child_person_ids_for_family_units(common_family_ids)
         partner_ids = _unique_ids([
             dict(person).get("personId")
             for person in self._get_partners_for_family_units(family_unit_ids)
@@ -455,8 +460,8 @@ class GraphRepository:
                 "center_person_id": str(person_id),
                 "spouse_id": str(spouse_id),
                 "family_unit_id": bridge_family_id,
-                "root_type": "familyUnit",
-                "root_id": bridge_family_id,
+                "root_type": "familyUnit" if bridge_family_id else "person",
+                "root_id": bridge_family_id or person_id,
                 "projection_reason": "marriage_bridge_projection",
             },
         )
@@ -923,7 +928,15 @@ class GraphRepository:
         right_ids = set(self.session.scalars(
             select(FamilyPartner.family_unit_id).where(FamilyPartner.person_id == str(spouse_id))
         ))
-        return [unit["familyUnitId"] for unit in self._get_family_units_by_ids(list(left_ids & right_ids))]
+        return [unit["familyUnitId"] for unit in self._get_family_units_by_ids(list(left_ids & right_ids))
+                if unit["type"] in {"marriage", "partner"}]
+
+    def _direct_spouse_ids(self, person_id: str) -> list[str]:
+        """从无向配偶表取得另一端人物，包括尚未建立家庭单元的独立记录。"""
+        pairs = self.session.scalars(select(Spouse).where(or_(
+            Spouse.person_a_id == person_id, Spouse.person_b_id == person_id,
+        )))
+        return sorted(row.person_b_id if row.person_a_id == person_id else row.person_a_id for row in pairs)
 
     def _are_spouses_or_partners(
         self,
@@ -1042,17 +1055,21 @@ class GraphRepository:
 
     def _get_center_spouse_options(self, person_id: str) -> list[dict[str, Any]]:
         """读取中心人物各家庭单元中的其他伴侣候选。"""
-        families = self._get_center_family_options(person_id)
+        families = [family for family in self._get_center_family_options(person_id)
+                    if family["family_type"] in {"marriage", "partner"}]
         spouse_ids = _unique_ids([
             spouse_id for family in families for spouse_id in family["spouse_ids"]
             if spouse_id != str(person_id)
         ])
-        people = {person["personId"]: person for person in self._get_people_by_ids(spouse_ids)}
+        independent = sorted(set(self._direct_spouse_ids(person_id)) - set(spouse_ids))
+        people = {person["personId"]: person for person in self._get_people_by_ids([*spouse_ids, *independent])}
         return [
             {"person": people[spouse_id], "family_unit_id": family["family_unit_id"], "child_count": family["child_count"]}
             for family in families
             for spouse_id in sorted(family["spouse_ids"], key=lambda value: (people.get(value, {}).get("name", ""), value))
             if spouse_id != str(person_id)
+        ] + [
+            {"person": people[spouse_id], "family_unit_id": None, "child_count": 0} for spouse_id in independent
         ]
 
     def _get_nine_kinship_summary(self, person_id: str) -> dict[str, Any]:

@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -350,3 +350,43 @@ def test_management_routes_require_real_session_without_overrides(management_cli
     assert client.post("/api/family-units", json={}).status_code == 401
     assert client.get("/api/relationships").status_code == 401
     assert client.delete("/api/relationships/SPOUSE_OF:a:b").status_code == 401
+
+
+# --- 大名册读取与来源核对 --- #
+
+
+def test_management_pagination_keeps_sources_with_bounded_queries(managed_family, repository_session):
+    """多页拼接应与整页相同，查询次数不随家庭或直接关系的数量增加。"""
+    repository = managed_family
+    repository.insert_people([{"personId": f"p:{index}", "name": f"家人{index}"} for index in range(24)])
+    repository.insert_families([{"familyUnitId": f"u:{index}"} for index in range(8)])
+    repository.insert_family_members({
+        f"u:{index}": (
+            {f"p:{3 * index}": 1, f"p:{3 * index + 1}": 2},
+            {f"p:{3 * index + 2}": {"relationKind": "adoptive", "birthOrder": 1}},
+        ) for index in range(8)
+    })
+    queries = []
+    engine = repository_session.get_bind()
+
+    def record_query(_conn, _cursor, statement, _params, _context, _many):
+        """仅记录本次读取的语句数量。"""
+        queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+        families = repository.list_family_units(0, 1000)
+        assert len(queries) == 3
+        queries.clear()
+        relationships = repository.list_relationships(0, 1000)
+        assert len(queries) == 3
+    finally:
+        event.remove(engine, "before_cursor_execute", record_query)
+    assert len(families) == 9
+    assert len(relationships) == 54
+    assert len({record["id"] for record in relationships}) == len(relationships)
+    assert all(row["source_family_ids"] == ["u:0"] for row in relationships
+               if row["relationship_type"] == "parent_child" and row["target_person_id"] == "p:2")
+    assert [record for page in range(0, len(relationships), 7)
+            for record in repository.list_relationships(page, 7)] == relationships
+    assert not repository.list_relationships(len(relationships), 10)

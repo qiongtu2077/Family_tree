@@ -180,8 +180,8 @@ export function useGraphData() {
   /**
    * 加载姻亲谱系图。
    */
-  async function loadInlawGraph(personId, spouseId, depth = 3) {
-    return loadGraph(() => getInlawGraph(personId, spouseId, depth), personId, 'inlaw')
+  async function loadInlawGraph(personId, spouseId, depth = 3, familyUnitId = null) {
+    return loadGraph(() => getInlawGraph(personId, spouseId, depth, familyUnitId), personId, 'inlaw')
   }
 
   /**

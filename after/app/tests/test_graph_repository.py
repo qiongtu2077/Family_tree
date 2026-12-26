@@ -9,6 +9,7 @@ from app.graph_models import (
     FamilyChild, FamilyPartner, FamilyUnit, GenealogyPerson, ParentChild, Spouse,
 )
 from app.repositories.graph_repository import GraphRepository
+from app.repositories.person_repository import PersonRepository
 
 
 # --- 多代与姻亲测试数据 --- #
@@ -256,3 +257,20 @@ def test_ancestor_cycle_diagnosis_and_traversal_terminate(family_graph, reposito
     assert cycle_people == {"father", "center", "child"}
     assert "center" in _person_ids(family_graph.get_mainline_graph("center", 10, 10))
     assert family_graph.get_relation_path("grandfather", "grandchild") is not None
+
+
+# --- 同伴侣多家庭的精确选择 --- #
+
+
+def test_inlaw_uses_selected_family_id(family_graph, repository_session):
+    """同一配偶有两个合法家庭时，姻亲图的子女范围只取当前所选家庭。"""
+    repository = PersonRepository(repository_session)
+    repository.create_family_unit({"familyUnitId": "second-marriage", "family_type": "marriage"})
+    repository.insert_family_members({
+        "second-marriage": ({"center": 1, "spouse": 2}, {"isolated": {"relationKind": "biological"}}),
+    })
+    first = family_graph.get_inlaw_graph("center", "spouse", 3, "center-family")
+    second = family_graph.get_inlaw_graph("center", "spouse", 3, "second-marriage")
+    assert _person_ids(first) - _person_ids(second) == {"child"}
+    assert _person_ids(second) - _person_ids(first) == {"isolated"}
+    assert family_graph.get_inlaw_graph("center", "spouse", 3, "parents") is None

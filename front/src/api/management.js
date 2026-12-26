@@ -52,6 +52,35 @@ export async function deleteManagementRelationship(relationshipId) {
   await apiClient.delete(`/relationships/${encodeURIComponent(relationshipId)}`)
 }
 
+// --- 批量资料 --- //
+
+/** 从已认证会话读取模板或导出工作簿，下载失败时保留错误状态。 */
+export async function downloadArchive(kind) {
+  const names = { template: '族谱导入模板.xlsx', people: '人物导入模板.csv', export: '族谱资料.xlsx' }
+  const response = await apiClient.get('/admin/archive/' + kind, { responseType: 'blob', timeout: 60000 })
+  const url = URL.createObjectURL(response.data)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = names[kind]
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** 只读预览，不发送确认标识。 */
+export async function previewArchive(file) {
+  const body = new FormData()
+  body.append('file', file)
+  return unwrap(await apiClient.post('/admin/archive/preview', body, { timeout: 60000 }))
+}
+
+/** 明确确认后发送原文件及本次预览标识，服务端再次完成校验。 */
+export async function importArchive(file, revision) {
+  const body = new FormData()
+  body.append('file', file)
+  body.append('revision', revision)
+  return unwrap(await apiClient.post('/admin/archive/import', body, { timeout: 180000 }))
+}
+
 /** 返回接口原文，保留 FastAPI 校验中的字段路径与具体信息。 */
 export function managementErrorMessage(error) {
   const detail = error.response?.data?.detail
